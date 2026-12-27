@@ -1,0 +1,22 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <application android:name=".App" android:allowNativeHeapPointerTagging="false"
+        android:memtagMode="off" android:gwpAsanMode="never">
+        <activity android:label="@string/vigil_engine_name" android:name=".PlayActivity" android:process=":engine" android:exported="false" android:launchMode="singleTask" android:taskAffinity="${applicationId}.choi"
+            android:screenOrientation="sensorLandscape" android:theme="@style/Vigil.Play" android:resizeableActivity="true"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode|touchscreen|fontScale|locale|layoutDirection" />
+        <activity android:label="@string/vigil_engine_name" android:name=".DesktopActivity" android:process=":desk" android:exported="false" android:launchMode="singleTask" android:taskAffinity="${applicationId}.may"
+            android:screenOrientation="sensorLandscape" android:theme="@style/Vigil.Play" android:resizeableActivity="true" android:windowSoftInputMode="adjustNothing"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode|touchscreen|fontScale|locale|layoutDirection" />
+        <service android:label="@string/vigil_engine_name" android:name=".DeskKeep" android:process=":desk" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="@string/vigil_keep_desk" />
+        </service>
+        <service android:label="@string/vigil_engine_name" android:name=".KeepService" android:process=":engine" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="@string/vigil_keep_play" />
+        </service>
+    </application>
+</manifest>

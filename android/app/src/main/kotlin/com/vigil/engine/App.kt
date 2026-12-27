@@ -1,0 +1,33 @@
+package com.vigil.engine
+
+import android.app.Application
+import android.content.Context
+import android.system.ErrnoException
+import android.system.Os
+import android.util.Log
+
+open class App : Application() {
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        Look.initLanguage(base)
+        if (android.os.Build.VERSION.SDK_INT < 29) return
+        if (getProcessName() == packageName || getProcessName().endsWith(":desk")) {
+            try { Saves.recover(this) } catch (e: Exception) {
+                android.widget.Toast.makeText(this, Look.t("Lỗi kiểm tra save · ", "Save check failed · ") + e.userText(),
+                    android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+        val file = when { getProcessName().endsWith(":engine") -> Store.envFile(this); getProcessName().endsWith(":desk") -> Store.deskEnv(this); else -> return }
+        // Vài phần của engine đọc biến môi trường ngay lúc nạp thư viện, nên đặt biến trước rồi mới nạp
+        try {
+            Os.setenv("VIGIL_RESULTS", Store.results(this).absolutePath, true)
+            if (packageName == "com.vigil.pc" && getProcessName().endsWith(":desk")) {
+                Launch.desktopEnv(this).forEach { (key, value) -> Os.setenv(key, value, true) }
+            } else file.takeIf { it.isFile }?.readLines()?.forEach { row ->
+                val at = row.indexOf('=')
+                if (at > 0) Os.setenv(row.substring(0, at), row.substring(at + 1), true)
+            }
+        } catch (e: ErrnoException) { Log.w("vigil", "không đặt được biến môi trường", e) }
+        Engine.load()
+    }
+}

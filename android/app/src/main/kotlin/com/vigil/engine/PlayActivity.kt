@@ -1,0 +1,323 @@
+package com.vigil.engine
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Color
+import android.hardware.input.InputManager
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.util.SparseIntArray
+import android.view.Gravity
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/** Màn hình chạy một chương trình Windows, trong tiến trình :engine. Chương trình xong thì cả tiến trình kết thúc và màn hình này tự mất. */
+class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputManager.InputDeviceListener {
+    companion object {
+        const val READY = "firstFrame"
+        const val EXE = "exe"
+        const val ARGS = "args"
+        const val SCREEN = "screen"
+        const val PAD = "pad"
+        const val DRAG = "drag"
+        const val FPS = "fps"
+        const val HINT = "hint"
+        const val FLAGS = "flags"
+    }
+    private lateinit var screen: ScreenView
+    private lateinit var box: FrameLayout
+    private var keys: PadView? = null
+    private var corner: TextView? = null
+    private var session: PlaySession? = null
+    private var first = true
+    private var visible = false
+    private var mode = PadView.Mode.NONE
+    private var started = false
+    private var wide = 1280; private var high = 720
+    private var drag = false                    // kéo ngón để di chuột tương đối, cho game góc nhìn thứ nhất
+    private var hint = true; private var hinted = 0; private var period = 16_666_667L
+    private var fps: FpsLog? = null
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        Look.initLanguage(this)
+        Engine.listener = this
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        Regex("(\\d+)x(\\d+)").matchEntire(intent.getStringExtra(SCREEN) ?: "")?.let { wide = max(160, it.groupValues[1].toInt()); high = max(120, it.groupValues[2].toInt()) }
+        drag = intent.getBooleanExtra(DRAG, false); hint = intent.getBooleanExtra(HINT, true)
+        screen = ScreenView(this, wide, high, drag); screen.holder.addCallback(this)
+        screen.capture = Store.prefs(this).getBoolean("mouseCapture", drag)
+        box = FrameLayout(this)
+        box.addView(screen, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        controls(PadView.Mode.entries.getOrElse(intent.getIntExtra(PAD, 0)) { PadView.Mode.NONE })
+        if (intent.getBooleanExtra(FPS, false)) toggleFps()
+        setContentView(box)
+        screen.requestFocus()
+        fastScreen()
+        getSystemService(InputManager::class.java).registerInputDeviceListener(this, null)
+        try { startForegroundService(Intent(this, KeepService::class.java).putExtra(EXE, intent.getStringExtra(EXE))) } catch (_: IllegalStateException) { } // máy không cho: vẫn chơi được, chỉ dễ bị tắt khi ra nền
+    }
+    override fun onNewIntent(i: Intent?) { super.onNewIntent(i); if (i?.hasExtra(EXE) == true && i.getStringExtra(EXE) != intent.getStringExtra(EXE)) Toast.makeText(this, Look.t("Đang chạy chương trình khác. Đóng nó trước", "Close the other program first."), Toast.LENGTH_LONG).show() }
+
+    /** Chọn tần số quét cao nhất ở độ phân giải đang dùng, và báo cho engine một khung nên dài bao lâu. */
+    private fun fastScreen() {
+        @Suppress("DEPRECATION") val d = if (Build.VERSION.SDK_INT >= 30) display else windowManager.defaultDisplay
+        val now = d?.mode ?: return
+        val best = d.supportedModes.filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }.maxByOrNull { it.refreshRate } ?: now
+        window.attributes = window.attributes.apply { preferredDisplayModeId = best.modeId; layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES }
+        period = (1e9 / best.refreshRate).toLong()
+        if (getSystemService(PowerManager::class.java).isSustainedPerformanceModeSupported && intent.getBooleanExtra("ben", false)) window.setSustainedPerformanceMode(true)
+    }
+    private fun hideBars() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.apply { hide(WindowInsets.Type.systemBars()); systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE }
+        } else @Suppress("DEPRECATION") {
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        }
+    }
+    override fun onWindowFocusChanged(has: Boolean) {
+        super.onWindowFocusChanged(has)
+        if (has) { hideBars(); screen.captureMouse() } else { keys?.drop(); screen.cancel(); padsOff() }
+    }
+    private fun controls(next: PadView.Mode) {
+        mode = next
+        keys?.let { it.drop(); box.removeView(it) }
+        keys = if (next == PadView.Mode.NONE) null else PadView(this, screen).also {
+            it.mode = next
+            box.addView(it, 1, FrameLayout.LayoutParams(-1, -1))
+        }
+    }
+    private fun toggleFps() {
+        corner?.let { box.removeView(it); corner = null; return }
+        corner = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setShadowLayer(4f, 0f, 0f, Color.BLACK)
+            textSize = 12f
+            box.addView(this, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        }
+    }
+    @Suppress("DEPRECATION")
+    private fun frame() {
+        if (first) {
+            first = false
+            intent.getParcelableExtra<android.os.ResultReceiver>(READY)?.send(1, null)
+            intent.removeExtra(READY)
+        }
+        if (!visible) return
+        hinted = Engine.hint(hint, period)
+        fps?.tick(hinted)
+        corner?.let { if (it.text != fps?.line) it.text = fps?.line }
+    }
+    override fun onResume() { super.onResume(); visible = true; Engine.background(false) }
+    override fun onPause() { visible = false; screen.releaseHardware(); Engine.background(true); super.onPause() }
+    internal fun flushSession() {
+        session?.flush()
+        fps?.flush()
+    }
+    override fun onDestroy() {
+        getSystemService(InputManager::class.java).unregisterInputDeviceListener(this)
+        if (isFinishing) { stopService(Intent(this, KeepService::class.java)); if (started) Engine.stop() else android.os.Process.killProcess(android.os.Process.myPid()) } // tiến trình còn sạch cũng bỏ: lần sau cần biến môi trường mới
+        super.onDestroy()
+    }
+
+    // ---- mặt vẽ ----
+    override fun surfaceCreated(h: SurfaceHolder) {}
+    override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, hh: Int) {
+        if (Build.VERSION.SDK_INT >= 30) h.surface.setFrameRate((1e9 / period).toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+        Engine.surface(h.surface)
+        if (started) return
+        Launch.surfaceSize(screen, w, hh)
+        val exe = intent.getStringExtra(EXE) ?: return finish()
+        started = true
+        Engine.hint(hint, period)
+        fps = FpsLog(this, exe)
+        val active = if (packageName == "com.vigil.pc" || packageName == "com.vigil.engine") try {
+            PlaySession(Store.log(this), ::frame) { fps?.flush() }
+        } catch (e: Exception) {
+            started = false
+            Toast.makeText(this, e.userText(), Toast.LENGTH_LONG).show()
+            return finish()
+        } else null
+        session = active
+        try { Store.lastRun(this).writeText(exe) } catch (_: java.io.IOException) { } // màn hình nền đọc để báo vì sao chương trình đóng
+        val r = Engine.start(exe, intent.getStringArrayExtra(ARGS), Store.root(this).path, Store.tmp(this).path, active?.channel ?: Store.log(this).path, intent.getStringExtra(FLAGS) ?: "") // biến môi trường đã đặt trong App
+        if (r != 0) { active?.flush(); Toast.makeText(this, EngineText.failure(r), Toast.LENGTH_LONG).show(); started = false; finish() }
+    }
+    override fun surfaceDestroyed(h: SurfaceHolder) { Engine.surface(null) } // về khi khung đang chép đã xong
+
+    /** CPU đã vẽ lên mặt này nên Vulkan không nối được: ẩn rồi hiện lại để Android cấp mặt mới. */
+    override fun renew() = runOnUiThread {
+        screen.visibility = View.INVISIBLE
+        screen.post { screen.visibility = View.VISIBLE; screen.requestFocus(); screen.captureMouse() }
+    }
+
+    // ---- rung: ưu tiên rung của chính tay cầm ----
+    override fun rumble(pad: Int, low: Int, high: Int) {
+        var v: Vibrator? = null
+        for (i in 0 until slots.size()) if (slots.valueAt(i) == pad) v = InputDevice.getDevice(slots.keyAt(i))?.vibrator?.takeIf { it.hasVibrator() }
+        val use = v ?: getSystemService(Vibrator::class.java) ?: return
+        val power = max(low, high) shr 8
+        if (power == 0) use.cancel() else use.vibrate(VibrationEffect.createOneShot(1000, max(1, power))) // game giữ rung thì gọi lại; quên tắt thì tự hết sau một giây
+    }
+
+    private fun hardwareMenu() {
+        val devices = InputDevice.getDeviceIds().asSequence().mapNotNull { InputDevice.getDevice(it) }
+            .filter { !it.isVirtual && it.isExternal }
+        val keyboard = devices.any { it.supportsSource(InputDevice.SOURCE_KEYBOARD) &&
+            it.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC }
+        val mouse = devices.any { it.supportsSource(InputDevice.SOURCE_MOUSE) ||
+            it.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE) }
+        fun status(on: Boolean) = if (on) Look.t("Đã kết nối", "Connected") else Look.t("Chưa thấy", "Not detected")
+        val label = Look.t("Bàn phím", "Keyboard") + "  ·  " + status(keyboard) + "\n" +
+            Look.t("Chuột", "Mouse") + "  ·  " + status(mouse)
+        val mode = if (screen.capture) Look.t("Dùng con trỏ tự do", "Use free cursor")
+                   else Look.t("Khóa chuột để xoay camera", "Capture mouse for camera control")
+        GlassDialog(this).setTitle(Look.t("Bàn phím và chuột", "Keyboard and mouse"))
+            .setMessage(label + "\n\n" + Look.t(
+                "Cắm đầu thu USB qua OTG hoặc ghép đôi trong Bluetooth. Dùng nút Quay lại để đổi chế độ chuột.",
+                "Connect a USB receiver via OTG or pair in Bluetooth settings. Press Back to switch mouse modes."))
+            .setPositiveButton(mode) { _, _ ->
+                screen.capture = !screen.capture
+                Store.prefs(this).edit().putBoolean("mouseCapture", screen.capture).apply()
+            }
+            .setNeutralButton("Bluetooth") { _, _ ->
+                try { startActivity(Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)) }
+                catch (_: android.content.ActivityNotFoundException) {
+                    Toast.makeText(this, Look.t("Mở Bluetooth trong Cài đặt của máy", "Open Bluetooth in device settings"), Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton(Look.t("Đóng", "Close"), null).show()
+    }
+    // ---- menu ----
+    @Deprecated("Legacy back handling enabled in manifest")
+    override fun onBackPressed() {
+        val rows = arrayOf(
+            Look.t("Bàn phím ảo", "On-screen keyboard"),
+            Look.t("Nút ảo · ${mode.label}", "Touch controls · ${mode.label}"),
+            if (drag) Look.t("Cảm ứng · Kéo để xoay góc nhìn", "Touch · Drag to look around") else Look.t("Cảm ứng · Chạm để di chuyển", "Touch · Tap to move"),
+            if (corner != null) Look.t("Ẩn số FPS", "Hide FPS") else Look.t("Hiện số FPS", "Show FPS"),
+            if (hint) Look.t("Gợi ý hiệu năng · Bật ($hinted luồng)", "Performance hints on ($hinted threads)") else Look.t("Gợi ý hiệu năng · Tắt", "Performance hints off"),
+            Look.t("Công tắc tối ưu đổi được ngay", "Change settings while playing"),
+            Look.t("Ghi bảng tối ưu ra tệp", "Save optimization report"),
+            Look.t("Bàn phím và chuột · Bluetooth / OTG", "Keyboard and mouse · Bluetooth / OTG"),
+            Look.t("Đóng chương trình", "Close program"))
+        GlassDialog(this).setItems(rows) { _, i ->
+            when (i) {
+                0 -> { screen.openKeyboard() }
+                1 -> controls(PadView.Mode.entries[(mode.ordinal + 1) % PadView.Mode.entries.size])
+                2 -> { drag = !drag; screen.drag = drag; screen.cancel() }
+                3 -> toggleFps()
+                4 -> { hint = !hint; Engine.hint(hint, period) }
+                5 -> liveOpts()
+                6 -> report()
+                7 -> hardwareMenu()
+                8 -> Engine.stop()
+            }
+        }.show()
+    }
+    private fun liveOpts() {
+        val live = Engine.optList().filter { it.live }
+        GlassDialog(this).setTitle(Look.t("Đổi và nhìn FPS", "Adjust settings and check FPS"))
+            .setMultiChoiceItems(live.map { "${it.name}: ${it.what}" }.toTypedArray(), BooleanArray(live.size) { live[it].on }) { _, i, on -> Engine.optSet(live[i].name, on) }
+            .setNegativeButton("FluidMotion") { _, _ ->
+                GlassDialog(this).setTitle("Vigil FluidMotion")
+                    .setSingleChoiceItems(arrayOf(Look.t("Tắt", "Off"), "2×"), Store.fluid(this) / 2) { dialog, level ->
+                        Store.setFluid(this, 2 * level)
+                        dialog.dismiss()
+                    }
+                    .setNeutralButton(Look.t("Dò chuyển động nhanh", "Fast motion search")) { _, _ ->
+                        GlassDialog(this).setTitle(Look.t("Dò chuyển động nhanh", "Fast motion search"))
+                            .setSingleChoiceItems(arrayOf(Look.t("Tắt", "Off"), Look.t("Bật", "On")),
+                                if (Store.flow(this)) 1 else 0) { dialog, index ->
+                                Store.setFlow(this, index == 1)
+                                dialog.dismiss()
+                            }.show()
+                    }.show()
+            }
+            .setNeutralButton("Vigil RCAS") { _, _ ->
+                GlassDialog(this).setTitle("Vigil RCAS")
+                    .setSingleChoiceItems(arrayOf(Look.t("Tắt", "Off"), Look.t("Nhẹ", "Lite"), Look.t("Vừa", "Medium"), Look.t("Mạnh", "Ultra")), Store.sharpness(this)) { dialog, level ->
+                        Store.setSharpness(this, level)
+                        dialog.dismiss()
+                    }.show()
+            }
+            .setPositiveButton(Look.t("Xong", "Done"), null).show()
+    }
+    private fun report() {
+        val f = File(Store.results(this), "bang-${Store.stamp()}.txt")
+        f.writeBytes(DeviceReport.device(this).toByteArray() + EngineText.report(Engine.optReport()?.toString(Charsets.UTF_8).orEmpty()).toByteArray())
+        Toast.makeText(this, Look.t("Đã ghi ${f.name}", "Saved ${f.name}"), Toast.LENGTH_LONG).show()
+    }
+
+    // ---- tay cầm thật ----
+    private val slots = SparseIntArray()         // mã thiết bị -> ghế 0..3
+    private class Pad { var buttons = 0; var hat = 0; val axes = FloatArray(6) }
+    private val pads = Array(4) { Pad() }
+    private fun slot(device: Int): Int {
+        val had = slots.get(device, -1)
+        if (had >= 0) return had
+        val s = (0..3).firstOrNull { k -> (0 until slots.size()).none { slots.valueAt(it) == k } } ?: return -1
+        slots.put(device, s)
+        return s
+    }
+    private fun send(s: Int) {
+        val p = pads[s]
+        fun stick(v: Float) = (v * 32767).roundToInt().coerceIn(-32768, 32767)
+        Engine.pad(s, true, p.buttons or p.hat, (p.axes[4] * 255).roundToInt().coerceIn(0, 255), (p.axes[5] * 255).roundToInt().coerceIn(0, 255), stick(p.axes[0]), stick(p.axes[1]), stick(p.axes[2]), stick(p.axes[3]))
+    }
+    private fun padsOff() { for (i in 0 until slots.size()) { val s = slots.valueAt(i); pads[s].apply { buttons = 0; hat = 0; axes.fill(0f) }; send(s) } }
+    override fun onInputDeviceAdded(id: Int) {}
+    override fun onInputDeviceChanged(id: Int) {}
+    override fun onInputDeviceRemoved(id: Int) { val s = slots.get(id, -1); if (s >= 0) { slots.delete(id); Engine.pad(s, false, 0, 0, 0, 0, 0, 0, 0) } }
+    private fun padBit(key: Int) = when (key) { // XINPUT_GAMEPAD_*
+        KeyEvent.KEYCODE_BUTTON_A -> 0x1000; KeyEvent.KEYCODE_BUTTON_B -> 0x2000; KeyEvent.KEYCODE_BUTTON_X -> 0x4000; KeyEvent.KEYCODE_BUTTON_Y -> 0x8000
+        KeyEvent.KEYCODE_BUTTON_L1 -> 0x100; KeyEvent.KEYCODE_BUTTON_R1 -> 0x200; KeyEvent.KEYCODE_BUTTON_START -> 0x10; KeyEvent.KEYCODE_BUTTON_SELECT -> 0x20
+        KeyEvent.KEYCODE_BUTTON_THUMBL -> 0x40; KeyEvent.KEYCODE_BUTTON_THUMBR -> 0x80; KeyEvent.KEYCODE_BUTTON_MODE -> 0x400
+        else -> 0
+    }
+    override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+        val down = e.action == KeyEvent.ACTION_DOWN; val pad = e.isFromSource(InputDevice.SOURCE_GAMEPAD) || e.isFromSource(InputDevice.SOURCE_JOYSTICK)
+        val bit = padBit(e.keyCode) or if (!pad) 0 else when (e.keyCode) { KeyEvent.KEYCODE_DPAD_UP -> 1; KeyEvent.KEYCODE_DPAD_DOWN -> 2; KeyEvent.KEYCODE_DPAD_LEFT -> 4; KeyEvent.KEYCODE_DPAD_RIGHT -> 8; else -> 0 }
+        val trigger = when (e.keyCode) { KeyEvent.KEYCODE_BUTTON_L2 -> 4; KeyEvent.KEYCODE_BUTTON_R2 -> 5; else -> -1 }
+        if (bit != 0 || trigger >= 0) {
+            val s = slot(e.deviceId); if (s < 0) return true
+            if (bit != 0) pads[s].buttons = if (down) pads[s].buttons or bit else pads[s].buttons and bit.inv()
+            else if (InputDevice.getDevice(e.deviceId)?.getMotionRange(if (trigger == 4) MotionEvent.AXIS_LTRIGGER else MotionEvent.AXIS_RTRIGGER) == null) pads[s].axes[trigger] = if (down) 1f else 0f // cò chỉ có bật và tắt
+            send(s)
+            return true
+        }
+        if (e.keyCode == KeyEvent.KEYCODE_BACK || e.keyCode == KeyEvent.KEYCODE_VOLUME_UP || e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) return super.dispatchKeyEvent(e)
+        return screen.hardwareKey(e) || super.dispatchKeyEvent(e)
+    }
+    override fun onGenericMotionEvent(e: MotionEvent): Boolean {
+        if (!e.isFromSource(InputDevice.SOURCE_JOYSTICK)) return super.onGenericMotionEvent(e)
+        val s = slot(e.deviceId); if (s < 0) return true
+        val p = pads[s]
+        fun dead(v: Float) = if (abs(v) < .05f) 0f else v // chỉ bỏ độ rơ của cần; vùng chết thật là việc của game
+        p.axes[0] = dead(e.getAxisValue(MotionEvent.AXIS_X)); p.axes[1] = -dead(e.getAxisValue(MotionEvent.AXIS_Y)); p.axes[2] = dead(e.getAxisValue(MotionEvent.AXIS_Z)); p.axes[3] = -dead(e.getAxisValue(MotionEvent.AXIS_RZ))
+        p.axes[4] = max(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE)); p.axes[5] = max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS))
+        val hx = e.getAxisValue(MotionEvent.AXIS_HAT_X); val hy = e.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        p.hat = (if (hy < -.5f) 1 else 0) or (if (hy > .5f) 2 else 0) or (if (hx < -.5f) 4 else 0) or (if (hx > .5f) 8 else 0)
+        send(s)
+        return true
+    }
+}
