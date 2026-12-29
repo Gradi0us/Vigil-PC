@@ -25,7 +25,7 @@ val runtimeAssets by tasks.registering(Copy::class) {
 }
 tasks.named("preBuild") { dependsOn(runtimeAssets) }
 
-kotlin.sourceSets.getByName("main").kotlin.srcDirs("../app/src/main/kotlin")
+kotlin.sourceSets.getByName("main").kotlin.srcDirs("../app/src/main/kotlin", "../app/src/offline/kotlin")
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
     exclude("**/MainActivity.kt", "**/SelfTest.kt", "**/Tune.kt")
 }

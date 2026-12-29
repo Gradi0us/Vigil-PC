@@ -59,8 +59,28 @@ endif()
 message(STATUS "Vigil Engine: ${COUNT} tệp C")
 
 add_library(engine OBJECT ${SOURCES} ${CORE}/nhip.c screen_android.c bionic.c hieu_nang.c chuyen_man.c)
+# Reinstalling the same translator changes the .so timestamp. Key the SPIR-V
+# cache by the compiler inputs, ABI and toolchain instead of the install date.
+file(GLOB shader_inputs CONFIGURE_DEPENDS
+    "${ENGINE}/d3d*.c" "${ENGINE}/d3d*.h" "${ENGINE}/d3d*.inc"
+    "${ENGINE}/nt_d3d*.c" "${ENGINE}/nt_shader*.h" "${ENGINE}/vg.h"
+    "${ENGINE}/toi_uu.h" "${CMAKE_CURRENT_SOURCE_DIR}/khronos/spirv*.h")
+set(shader_id "spv-v1|${CMAKE_C_COMPILER_ID}|${CMAKE_C_COMPILER_VERSION}|${ANDROID_ABI}")
+foreach(input IN LISTS shader_inputs)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
+    file(SHA256 "${input}" digest)
+    string(APPEND shader_id "|${digest}")
+endforeach()
+string(SHA256 shader_id "${shader_id}")
+string(SUBSTRING "${shader_id}" 0 16 shader_id)
+set_property(SOURCE ${ENGINE}/d3d_vk.c APPEND PROPERTY COMPILE_DEFINITIONS
+    "VIGIL_SHADER_BUILD=0x${shader_id}ULL")
 set_source_files_properties(${ENGINE}/main.c PROPERTIES COMPILE_DEFINITIONS "main=vigil_main")
 set_source_files_properties(screen_android.c bionic.c hieu_nang.c chuyen_man.c vigil_android.c PROPERTIES COMPILE_DEFINITIONS VG_PLAIN_MALLOC) # bộ nhớ của app không bao giờ nằm trong vùng 32 bit của chương trình
+# Match the per-object service bindings in engine/Makefile. Keep native_stub
+# unchanged in nt_dichvu.c so its wrappers call the original dispatcher.
+set_source_files_properties(${ENGINE}/pe.c PROPERTIES COMPILE_DEFINITIONS "native_stub=svc_native_stub")
+set_source_files_properties(${ENGINE}/nt_dichvu.c PROPERTIES COMPILE_DEFINITIONS VIGIL_SVC_BACKENDS)
 set_source_files_properties(${ENGINE}/nt_crt.c PROPERTIES COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/bionic.h")
 # Đầu tệp chuẩn của Khronos đi kèm: NDK không có spirv.h, và bản vulkan_core.h trong NDK có thể cũ hơn bản engine dùng
 target_include_directories(engine SYSTEM BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/khronos)

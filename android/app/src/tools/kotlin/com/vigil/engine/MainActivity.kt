@@ -60,6 +60,32 @@ class MainActivity : Activity() {
         box.addView(page, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(box)
         tab = state?.getInt("tab") ?: 0
+        // Private one-shot QA request. No external intent, command line or persistent profile edits.
+        val request = File(filesDir, "qa189.request")
+        if (state == null && applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
+            request.isFile && request.length() in 1L..4096L) {
+            val lines = runCatching { request.readLines() }.getOrNull()
+            if (request.delete() && lines != null && lines.size in 2..5 && (lines.size < 5 || lines[4] in setOf("internal","external")) && (lines.size < 4 || lines[3] in setOf("0", "2")) &&
+                (lines.size == 2 || lines[2] in setOf("off", "on", "dispatch")) && lines[0] in setOf("configured","full")) {
+                val exe = File(lines[1])
+                if (exe.isAbsolute && exe.extension.equals("exe", true) && exe.isFile && exe.canRead()) {
+                    EnvironmentUi(this).open(Program(exe.name, exe, emptyList())) {
+                        val mask = if (lines[0] == "full") 31 else it.driverMask
+                        startActivity(Launch.intent(this, it.exe, it.args, mask,
+                            history = lines.getOrNull(2) != "off", dispatchOnly = lines.getOrNull(2) == "dispatch", qaTemp = lines.getOrNull(4)).apply {
+                            lines.getOrNull(3)?.toIntOrNull()?.let { mode -> putExtra("metric", mode) }
+                        })
+                    }
+                    return
+                }
+            }
+        }
+        if (state == null && StorageProbe186.pending(this)) {
+            tab = 3
+            show()
+            background { say(StorageProbe186.run(applicationContext)) }
+            return
+        }
         if (state == null && intent.getBooleanExtra("npu_test", false) &&
             (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             intent.removeExtra("npu_test")
@@ -142,7 +168,7 @@ class MainActivity : Activity() {
     private fun play(exe: File, args: List<String>) {
         if (busy) { toast(Look.t("Đang chạy phép thử, chờ xong đã", "Wait for the test to finish.")); return }
         if (!exe.canRead()) { toast(Look.t("Không đọc được ${exe.path}. Cấp lại quyền truy cập mọi tệp", "Can't read ${exe.path}. Allow access to all files again.")); return }
-        EnvironmentUi(this).open(Program(exe.name, exe, args)) { startActivity(Launch.intent(this, it.exe, it.args)) }
+        EnvironmentUi(this).open(Program(exe.name, exe, args)) { startActivity(Launch.intent(this, it.exe, it.args, it.driverMask)) }
     }
     private fun more(dir: File, exe: File) {
         val rows = mutableListOf(Look.t("Mở kèm tham số", "Run with arguments"), Look.t("Chạy như cửa sổ lệnh, xem chữ in ra", "Run in a console and show output"), Look.t("Kiểm hàm Windows còn thiếu", "Check for missing Windows functions"))
@@ -199,6 +225,7 @@ class MainActivity : Activity() {
         page.addView(row(button(Look.t("Đo nhanh", "Quick test")) { measure(false) }, button(Look.t("Đo từng công tắc", "Test each")) { measure(true) }, button(Look.t("Dừng", "Stop")) { stop = true }, button(Look.t("Gửi bảng", "Share")) { send("last-tune") }))
         page.addView(label(Look.t("Các công tắc dưới đây áp cho lần mở chương trình sau. Chọn mức nén ảnh trong Cài đặt → Hình ảnh.", "Changes apply next time you start a program. Set texture compression in Settings → Graphics."), 12f))
         val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        HardwareSettings.show(this, rows)
         val p = Store.prefs(this)
         rows.addView(Switch(this).apply { text = Look.t("Gợi ý hiệu năng cho Android (ADPF)\ncần Android 13 trở lên", "Android performance hints (ADPF)\nRequires Android 13 or later"); isChecked = p.getBoolean("hint", true); setOnCheckedChangeListener { _, on -> p.edit().putBoolean("hint", on).apply() } })
         val list = try { Engine.optList() } catch (e: UnsatisfiedLinkError) { rows.addView(label(Look.t("Không nạp được engine", "Can't load the engine"))); emptyList() }
@@ -206,12 +233,12 @@ class MainActivity : Activity() {
             text = Look.t("Hiệu năng cao\nBật cùng lúc: %s. Không đổi hình. Nóng máy và tốn pin hơn", "High performance\nEnables %s. Same graphics, more heat and battery use.").format(list.filter { it.fast }.joinToString(", ") { it.name }); textSize = 16f; setPadding(0, dp(10), 0, dp(10))
             isChecked = Store.fast(context); setOnCheckedChangeListener { _, on -> Store.setFast(context, on); for (o in list) if (o.fast) Store.setOpt(context, o.name, null); show() }
         })
-        for (o in list.filterNot { it.name == "gpu.astc" }) rows.addView(Switch(this).apply {
+        for (o in list.filterNot { it.name == "gpu.astc" || it.name == "cpu.cache" }) rows.addView(Switch(this).apply {
             text = "${o.name}${if (o.def) "" else Look.t(" (mặc định tắt)", " (off by default)")}\n${o.what}"; setPadding(0, dp(6), 0, dp(6))
             isChecked = Store.optChoice(context, o.name) ?: (o.def || o.fast && Store.fast(context))
             setOnCheckedChangeListener { _, on -> Store.setOpt(context, o.name, if (on == (o.def || o.fast && Store.fast(context))) null else on) }
         })
-        rows.addView(button(Look.t("Trả hết về mặc định", "Reset all to defaults")) { Store.setFast(this, false); for (o in list) Store.setOpt(this, o.name, null); show() })
+        rows.addView(button(Look.t("Trả hết về mặc định", "Reset all to defaults")) { HardwareSettings.reset(this); Store.setFast(this, false); for (o in list) Store.setOpt(this, o.name, null); show() })
         page.addView(ScrollView(this).apply { addView(rows) }, LinearLayout.LayoutParams(-1, 0, 1f))
         page.addView(console(), LinearLayout.LayoutParams(-1, 0, 1f))
     }

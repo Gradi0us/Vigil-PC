@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "nt_them_mang2.h"
 #include <ctype.h>
+#include <errno.h>
 #include <pthread.h>
 #include <time.h>
 #include <sys/stat.h>
@@ -18,7 +19,7 @@ typedef struct { char *oid; Blob par; Blob key; u64 unused; } KeyInfo; // CERT_P
 typedef struct { char *oid; u32 crit, pad; Blob v; } Ext;
 typedef struct { u32 ver, p0; Blob serial; char *alg; Blob algp, issuer; u64 from, to; Blob subject; KeyInfo key; u64 uid[6]; u32 next, p1; Ext *ext; } Info; // CERT_INFO
 typedef struct Prop { struct Prop *next; u32 id, n; u8 *p; } Prop;
-typedef struct Ctx { u32 enc, p0; u8 *der; u32 n, p1; Info *info; u64 store; u32 magic; _Atomic int refs; X509 *x; Prop *props; Info in; u8 *serial; char oids[2][64]; } Ctx; // 40 byte đầu là CERT_CONTEXT
+typedef struct Ctx { u32 enc, p0; u8 *der; u32 n, p1; Info *info; u64 store; u32 magic; _Atomic int refs; X509 *x; Prop *props; Info in; u8 *serial; char oids[2][64]; int enum_hint; } Ctx; // 40 byte đầu là CERT_CONTEXT
 static pthread_mutex_t mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static Ctx *ctx_new(X509 *x) { // nhận một lượt giữ x
     Ctx *k = calloc(1, sizeof *k); Info *i; Der d, q, e; Span s; int n = 0; if (!k) { x509_free(x); return NULL; }
@@ -70,8 +71,48 @@ API(crypt32, CertDuplicateStore) { Store *s = store_get(c, arg(c, 0)); return s 
 static Ctx *store_at(Cpu *c, u64 h, int *i) { // mục thứ *i, đi cả vào kho con; trả lượt giữ mới. d2i_X509(NULL, &ctx->pbCertEncoded, …) của chương trình đẩy con trỏ đi, nên trả nó về chỗ cũ
     Store *s = store_get(c, h); Ctx *k = NULL; if (!s) return NULL; if (*i < s->n) { k = ctx_ref(s->v[*i]); k->der = k->x->der; k->n = (u32)k->x->n; } else { *i -= s->n; for (int j = 0; j < s->ncol && !k; j++) k = store_at(c, s->col[j], i); } obj_put(&s->o); return k;
 }
-static int ctx_index(Cpu *c, u64 h, Ctx *p) { for (int i = 0;; i++) { int j = i; Ctx *k = store_at(c, h, &j); if (!k) return -1; bool hit = k == p || (k->x->n == p->x->n && !memcmp(k->x->der, p->x->der, k->x->n)); ctx_put(k); if (hit) return i; } }
-API(crypt32, CertEnumCertificatesInStore) { Ctx *p = ctx_ok(arg(c, 1)); pthread_mutex_lock(&mu); int i = p ? ctx_index(c, arg(c, 0), p) + 1 : 0; Ctx *k = store_at(c, arg(c, 0), &i); pthread_mutex_unlock(&mu); if (p) ctx_put(p); return k ? (u64)k : bad(c, NOT_FOUND); }
+static int ctx_index(Cpu *c, u64 h, Ctx *p) {
+    // ADD_ALWAYS can create distinct contexts with identical DER. Resuming at
+    // the first byte match would return the second context forever.
+    int equivalent = -1;
+    for (int i = 0;; i++) {
+        int j = i;
+        Ctx *k = store_at(c, h, &j);
+        if (!k) return equivalent;
+        bool exact = k == p;
+        if (!exact && equivalent < 0 && k->x->n == p->x->n &&
+                !memcmp(k->x->der, p->x->der, k->x->n)) equivalent = i;
+        ctx_put(k);
+        if (exact) return i;
+    }
+}
+API(crypt32, CertEnumCertificatesInStore) {
+    Ctx *p = ctx_ok(arg(c, 1)), *k = NULL;
+    u64 h = arg(c, 0);
+    pthread_mutex_lock(&mu);
+    Store *s = store_get(c, h);
+    if (s) {
+        // Resume a flat store in O(1). A removal, replacement or collection
+        // must still use the original exact-context / equivalent-DER search.
+        if (!s->ncol && (!p || (p->enum_hint >= 0 && p->enum_hint < s->n && s->v[p->enum_hint] == p))) {
+            int i = p ? p->enum_hint + 1 : 0;
+            if (i < s->n) {
+                k = ctx_ref(s->v[i]);
+                k->enum_hint = i;
+                k->der = k->x->der;
+                k->n = (u32)k->x->n;
+            }
+        } else {
+            int i = p ? ctx_index(c, h, p) + 1 : 0;
+            k = store_at(c, h, &i);
+            if (k && !s->ncol) k->enum_hint = i;
+        }
+        obj_put(&s->o);
+    }
+    pthread_mutex_unlock(&mu);
+    if (p) ctx_put(p);
+    return k ? (u64)k : bad(c, NOT_FOUND);
+}
 static void name_text(Span n, char *o, size_t cap, u32 how, const char *sep);
 static bool name_attr(Span n, const char *oid, char *o, size_t cap);
 API(crypt32, CertFindCertificateInStore) { // (kho, mã, cờ, kiểu, tham số, trước)
@@ -199,35 +240,131 @@ typedef struct { u32 n, pad; Ctx *cert; Trust t; u64 rev, issuance, app, extra; 
 typedef struct { u32 n, p0; Trust t; u32 count, p1; Elem **el; u64 trust; u32 has, fresh; } Simple;
 typedef struct { u32 n; Trust t; u32 count; Simple **ch; u32 low, p1; u64 lower; u32 has, fresh; u8 id[16]; u32 magic; _Atomic int refs; Simple one, *pone; Elem e[10], *pe[10]; } Chain;
 static u32 trust_bits(u32 e) { return (e & VE_DATE ? 1 : 0) | (e & VE_SIG ? 8 : 0) | (e & VE_USAGE ? 0x10 : 0) | (e & VE_UNTRUSTED && !(e & VE_PARTIAL) ? 0x20 : 0) | (e & VE_PARTIAL ? 0x10000 : 0) | (e & VE_BAD ? 0x100 : 0); }
-API(crypt32, CertGetCertificateChain) { // (máy, ctx, giờ, kho thêm, tham số, cờ, 0, ra)
+// QA only. Same clock as socket events, no hostnames or certificate contents.
+typedef struct { unsigned id; long long ms; } CertSpan;
+static long long cert_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static CertSpan cert_begin(const char *op) {
+    static _Atomic unsigned seq;
+    if (atomic_load(&seq) >= 80 || !getenv("VIGIL_HISTORY")) return (CertSpan){0};
+    unsigned id = atomic_fetch_add(&seq, 1) + 1;
+    if (id > 80) return (CertSpan){0};
+    int saved = errno;
+    long long ms = cert_ms();
+    fprintf(stderr, "[R21CERT] pid=%d ms=%lld id=%u begin=%s\n", (int)getpid(), ms, id, op);
+    errno = saved;
+    return (CertSpan){id, ms};
+}
+static void cert_end(CertSpan t, u32 code) {
+    int saved = errno;
+    long long ms = cert_ms();
+    fprintf(stderr, "[R21CERT] pid=%d ms=%lld id=%u elapsed_ms=%lld code=%08x\n",
+            (int)getpid(), ms, t.id, ms-t.ms, (unsigned)code);
+    errno = saved;
+}
+static u64 cert_inner_chain(Cpu *c, u32 *result) { // (máy, ctx, giờ, kho thêm, tham số, cờ, 0, ra)
     Ctx *k = ctx_ok(arg(c, 1)); u64 *out = P(u64, 7); if (!k || !out) return bad(c, INVAL); X509 *v[64], *path[10]; int n = 1, np = 0; v[0] = k->x; Ctx *hold[64]; int nh = 0;
     for (int i = 0; arg(c, 3) && n < 60; i++) { int j = i; Ctx *q = store_at(c, arg(c, 3), &j); if (!q) break; hold[nh++] = q; v[n++] = q->x; } u64 ca = store_named(c, "CA"); for (int i = 0; ca && n < 60; i++) { int j = i; Ctx *q = store_at(c, ca, &j); if (!q) break; hold[nh++] = q; v[n++] = q->x; } if (ca) handle_close(ca);
     bool server = false; const u8 *para = P(u8, 4); if (para && *(u32 *)para >= 32) { u32 cnt = *(u32 *)(para + 16); char **o = *(char ***)(para + 24); for (u32 i = 0; i < cnt && o; i++) server |= !strcmp(o[i], "1.3.6.1.5.5.7.3.1"); } // RequestedUsage
     i64 now = arg(c, 2) ? from_ft(*P(u64, 2)) : time(NULL); u32 e = x509_verify(v, n, NULL, now, server, path, &np, 10); Chain *r = calloc(1, sizeof *r); for (int i = 0; i < nh; i++) ctx_put(hold[i]);
     r->n = 72; r->t.err = r->one.t.err = trust_bits(e); r->t.info = r->one.t.info = 0x100; r->count = 1; r->pone = &r->one; r->ch = &r->pone; r->magic = 0x4e494843; atomic_init(&r->refs, 1); r->one.n = 56; r->one.count = (u32)np; r->one.el = r->pe;
-    for (int i = 0; i < np; i++) { bool self_ = path[i]->issuer.n == path[i]->subject.n && !memcmp(path[i]->issuer.p, path[i]->subject.p, path[i]->issuer.n); u32 b = 0; if (now < path[i]->from || now > path[i]->to) b |= 1; if (self_ && i == np - 1 && e & VE_UNTRUSTED) b |= 0x20; if (!i) b |= trust_bits(e) & 0x110; r->e[i] = (Elem){ 56, 0, ctx_new(path[i]), { b, self_ ? 0xc : 4 }, 0, 0, 0, 0 }; r->pe[i] = &r->e[i]; } *out = (u64)r; return 1;
+    for (int i = 0; i < np; i++) { bool self_ = path[i]->issuer.n == path[i]->subject.n && !memcmp(path[i]->issuer.p, path[i]->subject.p, path[i]->issuer.n); u32 b = 0; if (now < path[i]->from || now > path[i]->to) b |= 1; if (self_ && i == np - 1 && e & VE_UNTRUSTED) b |= 0x20; if (!i) b |= trust_bits(e) & 0x110; r->e[i] = (Elem){ 56, 0, ctx_new(path[i]), { b, self_ ? 0xc : 4 }, 0, 0, 0, 0 }; r->pe[i] = &r->e[i]; } *result = r->t.err; *out = (u64)r; return 1;
+}
+API(crypt32, CertGetCertificateChain) {
+    CertSpan t = cert_begin("chain");
+    u32 result = 0;
+    u64 ok = cert_inner_chain(c, &result);
+    if (t.id) cert_end(t, ok ? result : get_err(c));
+    return ok;
 }
 static Chain *chain_ok(u64 p) { Chain *r = (Chain *)p; return r && r->magic == 0x4e494843 ? r : NULL; }
 API(crypt32, CertFreeCertificateChain) { Chain *r = chain_ok(arg(c, 0)); if (r && atomic_fetch_sub(&r->refs, 1) == 1) { for (u32 i = 0; i < r->one.count; i++) ctx_put(r->e[i].cert); r->magic = 0; free(r); } return 0; }
 API(crypt32, CertDuplicateCertificateChain) { Chain *r = chain_ok(arg(c, 0)); if (r) atomic_fetch_add(&r->refs, 1); return (u64)r; }
-API(crypt32, CertVerifyCertificateChainPolicy) { // (chính sách, chuỗi, tham số {cb, cờ, thêm}, ra {cb, lỗi, chuỗi, mắt, thêm})
+static u64 cert_inner_policy(Cpu *c, u32 *result) { // (chính sách, chuỗi, tham số {cb, cờ, thêm}, ra {cb, lỗi, chuỗi, mắt, thêm})
     Chain *r = chain_ok(arg(c, 1)); u32 *o = P(u32, 3), pol = U32(0); const u8 *pa = P(u8, 2); if (!r || !o) return bad(c, INVAL); if (arg(c, 0) > 0xffff || pol < 1 || pol > 8) return bad(c, NO_FILE); u32 fl = pa && *(u32 *)pa >= 8 ? *(u32 *)(pa + 4) : 0, t = r->t.err, e = 0; i32 ch = 0, el = 0; const u8 *x = pa && *(u32 *)pa >= 16 ? *(const u8 *const *)(pa + 8) : NULL;
     if (pol == 4 && x && *(u32 *)x >= 24) { u32 ck = *(u32 *)(x + 8); if (ck & 0x100) t &= ~0x10020u; if (ck & 0x2000) t &= ~1u; if (ck & 0x200) t &= ~0x10u; } // fdwChecks của SSL_EXTRA_CERT_CHAIN_POLICY_PARA
     if (fl & 0x10) t &= ~0x20u; if (fl & 0xf) t &= ~1u; if (fl & 0x20) t &= ~0x10u;
     if (t & 8) e = 0x80096004u; else if (t & 0x10000) e = 0x800B010Au, el = (i32)r->one.count - 1; else if (t & 0x20) e = 0x800B0109u, el = (i32)r->one.count - 1; else if (t & 1) { e = 0x800B0101u; for (u32 i = 0; i < r->one.count; i++) if (r->e[i].t.err & 1) { el = (i32)i; break; } } else if (t & 0x10) e = 0x800B0110u; else if (t & 0x100) e = 0x800B010Au; // CERT_E_CHAINING, UNTRUSTEDROOT, EXPIRED, WRONG_USAGE
     if (!e && pol == 4 && r->one.count) { X509 *lf = r->e[0].cert->x; if (x && *(u32 *)x >= 24) { u64 nm = *(u64 *)(x + 16); char h[256]; if (nm && !(*(u32 *)(x + 8) & 0x1000)) { w2a((u16 *)nm, -1, h, sizeof h); if (!x509_host(lf, h)) e = 0x800B010Fu; } if (*(u32 *)(x + 4) == 2 && lf->has_eku && !lf->server_ok) e = 0x800B0110u; } } // CERT_E_CN_NO_MATCH
     if (!e && pol == 5) for (u32 i = 1; i < r->one.count && !e; i++) { const X509 *z = r->e[i].cert->x; if (z->version && (!z->has_bc || !z->ca)) e = 0x80096019u, el = (i32)i; } /* TRUST_E_BASIC_CONSTRAINTS */ if (!e && pol == 7) { e = 0x800B0109u; el = (i32)r->one.count - 1; } // gốc của Microsoft: kho của máy không có danh sách riêng đó
-    o[1] = e; ((i32 *)o)[2] = e ? ch : -1; ((i32 *)o)[3] = e ? el : -1; return 1;
+    *result = e; o[1] = e; ((i32 *)o)[2] = e ? ch : -1; ((i32 *)o)[3] = e ? el : -1; return 1;
+}
+API(crypt32, CertVerifyCertificateChainPolicy) {
+    CertSpan t = cert_begin("policy");
+    u32 result = 0;
+    u64 ok = cert_inner_policy(c, &result);
+    if (t.id) cert_end(t, ok ? result : get_err(c));
+    return ok;
 }
 // ---- CryptQueryObject: đọc tệp hay khối chứng chỉ ----
-API(crypt32, CryptQueryObject) { // (loại, vật, nhận nội dung, nhận khuôn, cờ, *mã, *nội dung, *khuôn, *kho, *msg, *ctx)
-    size_t n = 0; u8 *own = NULL; const u8 *p; char t[1024]; if (U32(0) == 1) { w2a(P(u16, 1), -1, t, sizeof t); p = own = read_all(t, &n); if (!p) return bad(c, NO_FILE); } else { Blob *b = P(Blob, 1); p = b->p; n = b->n; } Store *s = store_new(NULL); int got = load_blob(s, p, n); Der q; Span z = { p, n }; bool p7 = false; if (der_want(&z, 0x30, &q)) { Der id; p7 = der_want(&q.body, 6, &id); } bool pem = n > 10 && memmem(p, n, "-----BEGIN", 10); free(own); if (got < 1) { obj_put(&s->o); return bad(c, 0x80092009u); } // CRYPT_E_NO_MATCH
-    if (arg(c, 5)) *P(u32, 5) = 0x10001; if (arg(c, 6)) *P(u32, 6) = p7 ? 8 : 1; if (arg(c, 7)) *P(u32, 7) = pem ? 2 : 1; if (arg(c, 9)) *P(u64, 9) = 0; if (arg(c, 10)) *P(u64, 10) = p7 ? 0 : (u64)ctx_ref(s->v[0]); if (arg(c, 8)) *P(u64, 8) = handle_new(&s->o); else obj_put(&s->o); return 1;
+#include "cert189.inc"
+API(crypt32, CryptQueryObject) {
+    size_t n=0;
+    u8 *own=NULL;
+    const u8 *p=NULL;
+    u32 err=NO_FILE, mask=U32(2);
+    bool embedded=false;
+    if (!arg(c,1)) return bad(c,INVAL);
+    if (U32(0)==1) {
+        char t[1024]; w2a(P(u16,1),-1,t,sizeof t);
+        if (mask & (1u<<10)) {
+            own=embedded_cert(t,&n,&err);
+            embedded=own!=NULL;
+            history_graphics("cert_pe_read",embedded ? 0 : err);
+            if (!own && mask==(1u<<10)) return bad(c,err);
+        }
+        if (!own) own=read_all(t,&n);
+        if (!own) return bad(c,err);
+        p=own;
+    } else if (U32(0)==2) {
+        Blob *b=P(Blob,1); p=b->p; n=b->n;
+        if (!p || !n) return bad(c,INVAL);
+    } else return bad(c,INVAL);
+    Store *s=store_new(NULL);
+    Der q,id; Span z={p,n};
+    bool p7=der_want(&z,0x30,&q) && der_want(&q.body,6,&id) && oid_is(id.body,"1.2.840.113549.1.7.2");
+    bool pem=!embedded && n>10 && memmem(p,n,"-----BEGIN",10);
+    u32 type=embedded ? 10 : p7 ? 8 : 1;
+    u32 format=pem ? 2 : 1;
+    u64 msg=0,store=0;
+    err=0x80092009u;
+    if ((embedded && !p7) || !(mask & (1u<<type)) || !(U32(3)&(1u<<format)) ||
+        load_blob(s,p,n)<1) goto failed;
+    err=8;
+    if (p7 && arg(c,9)) {
+        CertMessage *m=calloc(1,sizeof *m);
+        if (!m) goto failed;
+        obj_init(&m->o,OBJ_OTHER,msg_free);
+        m->certs=store_new(NULL);
+        for (int i=0;i<s->n;i++) {
+            if (!store_push(m->certs,s->v[i])) { obj_put(&m->o); goto failed; }
+            ctx_ref(s->v[i]);
+        }
+        m->encoded=malloc(n);
+        if (!m->encoded) { obj_put(&m->o); goto failed; }
+        memcpy(m->encoded,p,n); m->bytes=(u32)n;
+        msg=handle_new(&m->o);
+        if (!msg) { obj_put(&m->o); goto failed; }
+    }
+    if (arg(c,8) && !(store=handle_new(&s->o))) goto failed;
+    if (arg(c,5)) *P(u32,5)=0x10001;
+    if (arg(c,6)) *P(u32,6)=type;
+    if (arg(c,7)) *P(u32,7)=format;
+    if (arg(c,9)) *P(u64,9)=msg;
+    if (arg(c,10)) *P(u64,10)=p7 ? 0 : (u64)ctx_ref(s->v[0]);
+    if (arg(c,8)) *P(u64,8)=store; else obj_put(&s->o);
+    free(own); return 1;
+failed:
+    if (msg) handle_close(msg);
+    obj_put(&s->o); free(own); return bad(c,err);
 }
 API(crypt32, CryptAcquireCertificatePrivateKey) { return bad(c, 0x8009200Bu); } // CRYPT_E_NO_KEY_PROPERTY: chứng chỉ nhập vào chưa kèm khoá riêng
 API(crypt32, PFXIsPFXBlob) { Blob *b = P(Blob, 0); Span s = { b->p, b->n }; Der q, v, a, id; return der_want(&s, 0x30, &q) && der_want(&q.body, 2, &v) && v.body.n == 1 && v.body.p[0] == 3 && der_want(&q.body, 0x30, &a) && der_want(&a.body, 6, &id) && (oid_is(id.body, "1.2.840.113549.1.7.1") || oid_is(id.body, "1.2.840.113549.1.7.2")); }
 API(crypt32, PFXImportCertStore) { if (!m_PFXIsPFXBlob(c)) return bad(c, BADTAG); return bad(c, 0x80090029u); } // NTE_NOT_SUPPORTED: chưa giải được khối PKCS#12
-API(crypt32, CryptMsgGetParam) { return bad(c, INVAL); } API(crypt32, CryptMsgClose) { return 1; }
+
 
 // ======== secur32: gói Schannel phía khách ========
 #define SE(x) ((u32)(x))
@@ -273,7 +410,13 @@ static u64 init_ctx(Cpu *c, bool wide) { // (cred, ctx, đích, yêu cầu, 0, b
 send:;
     Bytes *o = tls_out(s->t); u32 n = (u32)(o->n - o->at); if (ob) { if (req & 0x100) { ob->p = n ? proc_alloc(n, false) : NULL; if (n) memcpy(ob->p, o->p + o->at, n); ob->n = n; } else { if (ob->n < n) return SE(0x80090321); if (n) memcpy(ob->p, o->p + o->at, n); ob->n = n; } bytes_eat(o, n); } if (!r) s->done = true; return r; // ISC_REQ_ALLOCATE_MEMORY; BUFFER_TOO_SMALL
 }
-API(secur32, InitializeSecurityContextA) { return init_ctx(c, false); } API(secur32, InitializeSecurityContextW) { return init_ctx(c, true); }
+static u64 traced_init_ctx(Cpu *c, bool wide) {
+    CertSpan t = cert_begin("schannel");
+    u64 status = init_ctx(c, wide);
+    if (t.id) cert_end(t, (u32)status);
+    return status;
+}
+API(secur32, InitializeSecurityContextA) { return traced_init_ctx(c, false); } API(secur32, InitializeSecurityContextW) { return traced_init_ctx(c, true); }
 API(secur32, ApplyControlToken) { Sec *s = sec_of(P(u64, 0)); SDesc *d = P(SDesc, 1); if (!s) return SE(0x80090301); for (u32 i = 0; d && i < d->n; i++) if ((d->b[i].type & 0xfffffff) == 2 && d->b[i].n >= 4 && *(u32 *)d->b[i].p == 1) { s->shut = true; return 0; } return SE(0x80090302); } // SCHANNEL_SHUTDOWN
 API(secur32, FreeContextBuffer) { proc_free(P(void, 0)); return 0; }
 static u32 head_size(Tls *t) { return tls_version(t) == 0x304 || (tls_suite(t) & 0xfff0) == 0xcca0 ? 5 : 13; } static u32 tail_size(Tls *t) { return tls_version(t) == 0x304 ? 17 : 16; }

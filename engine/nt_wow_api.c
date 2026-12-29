@@ -1,10 +1,11 @@
 // Những hàm phải viết riêng cho mã 32 bit: hoặc bố cục khác hẳn bản 64 bit, hoặc liên quan tới module và ngoại lệ 32 bit.
 #include "nt_wow.h"
 #include "nt_thieu.h"
+#define set_err(c, e) api_set_error((c), (e))
 #include <strings.h>
 #include <unistd.h>
 
-const char *native_info(u32 k, void **fn);
+const char *wow_native_info(u32 k, void **fn);
 u32 wow_iob(void);
 extern int crt_fmode;                     // nt_crt.c
 u32 *wow_fmode;                           // ô _fmode mà chương trình thấy
@@ -15,7 +16,7 @@ u32 *wow_fmode;                           // ô _fmode mà chương trình thấ
 // Gọi một hàm của engine bằng tham số 64 bit
 u64 wow_engine_at(Cpu *c, u64 at, int n, const u64 *v) { // at: cửa API của bản 64 bit
     u64 r[16]; void *fn = NULL; u32 k;
-    if (at && wow_is_stub(at, &k)) native_info(k, &fn);
+    if (at && wow_is_stub(at, &k)) wow_native_info(k, &fn);
     if (!fn) die("chưa có hàm mà lớp 32 bit cần");
     memcpy(r, c->r, sizeof r);
     u64 f = ((c->r[RSP] - 8 * (u64)(n < 4 ? 4 : n)) & ~15ull) - 8;
@@ -78,6 +79,37 @@ u32 wow_data(const char *name) {
 VAR(p_acmdln, "_acmdln") VAR(p_wcmdln, "_wcmdln") VAR(p_pgmptr, "_pgmptr") VAR(p_wpgmptr, "_wpgmptr") VAR(p_argc, "__argc") VAR(p_argv, "__argv") VAR(p_wargv, "__wargv") VAR(p_environ, "_environ") VAR(p_wenviron, "_wenviron")
 VAR(p_initenv, "__initenv") VAR(p_winitenv, "__winitenv") VAR(p_fmode, "_fmode") VAR(p_commode, "_commode") VAR(iob_func, "_iob")
 S(errno_) { if (!wow_errno) { wow_errno = (int *)wow_engine(c, "crt", "_errno", 0, NULL); *(i32 *)(c->fs + WOW_ERRNO) = *wow_errno; } RET(c->fs + WOW_ERRNO); }
+// MSVCP holds addresses of three fields in the guest FILE, not host pointers.
+S(stream_ptrs) {
+    u32 base = wow_iob(), stream = a[0];
+    if (!base || stream - base >= 64 * 32 || (stream - base) % 32) RET(22);
+    if (a[1]) *PTR(u32, a[1]) = stream + 8;
+    if (a[2]) *PTR(u32, a[2]) = stream;
+    if (a[3]) *PTR(u32, a[3]) = stream + 4;
+    RET(0);
+}
+S(pctype_table) { u32 t = wow_data("_pctype"); RET(t ? *PTR(u32, t) : 0); }
+S(pwctype_table) { u32 t = wow_data("_pwctype"); RET(t ? *PTR(u32, t) : 0); }
+S(locale_names) {
+    typedef struct { u32 ptr[6]; u16 names[6][64]; } Locale32;
+    static __thread Locale32 *view;
+    if (!view) view = wow_calloc(1, sizeof(*view));
+    u16 **src = (u16 **)wow_engine(c, "crt", "___lc_locale_name_func", 0, NULL);
+    if (!view || !src) RET(0);
+    for (int i = 0; i < 6; ++i) {
+        if (src[i]) memcpy(view->names[i], src[i], sizeof(view->names[i]));
+        view->ptr[i] = src[i] ? (u32)(u64)view->names[i] : 0;
+    }
+    RET(view->ptr);
+}
+S(locale_handles) {
+    static __thread u32 *view;
+    if (!view) view = wow_calloc(6, sizeof(u32));
+    u32 *src = (u32 *)wow_engine(c, "crt", "___lc_handle_func", 0, NULL);
+    if (!view || !src) RET(0);
+    memcpy(view, src, 6 * sizeof(u32));
+    RET(view);
+}
 S(acrt_iob) { RET(wow_iob() + 32 * (a[0] & 63)); }
 S(getmainargs) { *PTR(u32, a[0]) = (u32)g_argc; *PTR(u32, a[1]) = *PTR(u32, wow_data("__argv")); *PTR(u32, a[2]) = *PTR(u32, wow_data("_environ")); RET(0); }
 S(wgetmainargs) { *PTR(u32, a[0]) = (u32)g_argc; *PTR(u32, a[1]) = *PTR(u32, wow_data("__wargv")); *PTR(u32, a[2]) = *PTR(u32, wow_data("_wenviron")); RET(0); }
@@ -134,6 +166,8 @@ static char *name_arg(u32 at, bool w) {
 static u64 lib(Cpu *c, u32 at, bool w) {
     if (!at) { set_err(c, 87); return 0; }
     char *s = name_arg(at, w); u32 e, h = s ? wow_library(s, &e) : (e = 8, 0u);
+    if (s && strlen(s)>=11 && !strcasecmp(s+strlen(s)-11,"cabinet.dll") && getenv("VIGIL_HISTORY"))
+        fprintf(stderr,"[CAB27] load=%d error=%u\n",!!h,h?0:e);
     free(s);
     if (!h) set_err(c, e ? e : 126);
     return h;
@@ -172,13 +206,19 @@ S(GetModuleFileNameA) { return file_name(c, a, false, out); }
 S(GetModuleFileNameW) { return file_name(c, a, true, out); }
 S(GetProcAddress) {
     u32 at = wow_proc(a[0] ? a[0] : wow_modules->base, a[1] >> 16 ? PTR(char, a[1]) : NULL, a[1]);
+    if (getenv("VIGIL_HISTORY") && a[0]) {
+        Module *owner=module_at(a[0]);
+        if (owner && !strcasecmp(owner->name,"cabinet.dll"))
+            fprintf(stderr,"[CAB27] proc=%.40s ordinal=%u found=%d\n",a[1]>>16?PTR(char,a[1]):"-",a[1]>>16?0:a[1],!!at);
+    }
     if (!at) {
-        if (opt_on(OPT_MISSING)) {
+        if (opt_on(OPT_MISSING) || opt_on(OPT_API_ERRORS)) {
             u32 h = a[0] ? a[0] : wow_modules->base;
             Mod32 *m = wow_module_at(h), *caller = wow_module_at(a[-1]);
             Module *b = m ? NULL : module_at(h), from = {0};
             if (caller) memcpy(from.name, caller->name, sizeof from.name);
-            if (m || b) missing_symbol("GetProcAddress", m ? m->name : b->name,
+            if ((m || b) && opt_on(OPT_API_ERRORS)) api_absent(m ? m->name : b->name, a[1] >> 16 ? PTR(char,a[1]) : NULL, (u16)a[1], 127);
+            if ((m || b) && opt_on(OPT_MISSING)) missing_symbol("GetProcAddress", m ? m->name : b->name,
                 a[1] >> 16 ? PTR(char,a[1]) : NULL, (u16)a[1], caller ? &from : NULL);
         }
         set_err(c, 127);
@@ -204,12 +244,19 @@ S(_allshr) { u8 k = (u8)c->r[RCX]; RET((i64)EDXEAX >> (k > 63 ? 63 : k)); }
 
 // ---- hệ thống ----
 S(EncodePointer) { RET(a[0] ^ 0x5a3c96e1u); } // tự nghịch đảo: Decode là cùng một phép
-S(IsWow64Process) { *PTR(u32, a[1]) = 1; RET(1); }
-S(GetSystemInfo) {
-    u32 *o = PTR(u32, a[0]); u32 cpus = (u32)sysconf(_SC_NPROCESSORS_ONLN);
-    o[0] = 0; o[1] = 4096; o[2] = 0x10000; o[3] = 0x7ffeffff; o[4] = cpus >= 32 ? ~0u : (1u << cpus) - 1; o[5] = cpus; o[6] = 586; o[7] = 0x10000; o[8] = 6;
-    RET(0);
+S(IsWow64Process) { RET(wow_engine(c, "kernel32", "IsWow64Process", 2, (u64[]){ wow_ptr64(a[0]), a[1] })); }
+S(IsWow64Process2) { RET(wow_engine(c, "kernel32", "IsWow64Process2", 3, (u64[]){ wow_ptr64(a[0]), a[1], a[2] })); }
+static void system_info32(Cpu *c, u32 *o, bool native) {
+    u64 n[6] = {0};
+    wow_engine(c, "kernel32", "GetNativeSystemInfo", 1, (u64[]){ (u64)n });
+    o[0] = native ? (u32)n[0] : 0;
+    o[1] = n[0] >> 32; o[2] = (u32)n[1]; o[3] = 0x7ffeffff;
+    o[4] = (u32)n[3]; o[5] = (u32)n[4] > 32 ? 32 : (u32)n[4];
+    o[6] = native ? n[4] >> 32 : 586;
+    o[7] = (u32)n[5]; o[8] = n[5] >> 32;
 }
+S(GetSystemInfo) { system_info32(c, PTR(u32, a[0]), false); RET(0); }
+S(GetNativeSystemInfo) { system_info32(c, PTR(u32, a[0]), true); RET(0); }
 static bool query(Cpu *c, u32 at, u32 to, u32 len, u64 *out) { // MEMORY_BASIC_INFORMATION: 28 byte ở đây, 48 byte trong engine
     u64 m[6] = { 0 }; u32 *o = PTR(u32, to);
     if (len < 28) { set_err(c, 24); RET(0); }
@@ -343,6 +390,9 @@ const WowSpecial wow_specials[] = {
 #define A(n, b) { #n, b, s_##n },
     { "__p__acmdln", -1, s_p_acmdln }, { "__p__wcmdln", -1, s_p_wcmdln }, { "__p__pgmptr", -1, s_p_pgmptr }, { "__p__wpgmptr", -1, s_p_wpgmptr }, { "__p___argc", -1, s_p_argc }, { "__p___argv", -1, s_p_argv }, { "__p___wargv", -1, s_p_wargv },
     { "__p__environ", -1, s_p_environ }, { "__p__wenviron", -1, s_p_wenviron }, { "__p___initenv", -1, s_p_initenv }, { "__p___winitenv", -1, s_p_winitenv }, { "__p__fmode", -1, s_p_fmode }, { "__p__commode", -1, s_p_commode },
+    { "__pctype_func", -1, s_pctype_table }, { "__pwctype_func", -1, s_pwctype_table },
+    { "___lc_locale_name_func", -1, s_locale_names }, { "___lc_handle_func", -1, s_locale_handles },
+    { "_get_stream_buffer_pointers", -1, s_stream_ptrs },
     { "__iob_func", -1, s_iob_func }, { "__p__iob", -1, s_iob_func }, { "__acrt_iob_func", -1, s_acrt_iob }, { "_errno", -1, s_errno_ }, { "__getmainargs", -1, s_getmainargs }, { "__wgetmainargs", -1, s_wgetmainargs },
     { "_initterm", -1, s_initterm }, { "_initterm_e", -1, s_initterm_e }, { "__dllonexit", -1, s_dllonexit }, { "qsort", -1, s_qsort }, { "bsearch", -1, s_bsearch }, { "_lfind", -1, s_lfind }, { "_lsearch", -1, s_lsearch },
     A(isupper, -1) A(islower, -1) A(isdigit, -1) A(isalpha, -1) A(isalnum, -1) A(isxdigit, -1) A(isspace, -1) A(tolower, -1) A(toupper, -1) A(abs, -1) { "labs", -1, s_abs }, { "_abs64", -1, s_llabs }, { "llabs", -1, s_llabs }, { "_ftol", -1, s_ftol }, { "_ftol2", -1, s_ftol }, { "_ftol2_sse", -1, s_ftol },
@@ -353,7 +403,7 @@ const WowSpecial wow_specials[] = {
     A(_allmul, 16) A(_alldiv, 16) A(_allrem, 16) A(_aulldiv, 16) A(_aullrem, 16) A(_allshl, 0) A(_allshr, 0) A(_aullshr, 0)
     A(EncodePointer, 4) { "DecodePointer", 4, s_EncodePointer }, { "EncodeSystemPointer", 4, s_EncodePointer }, { "DecodeSystemPointer", 4, s_EncodePointer }, { "RtlEncodePointer", 4, s_EncodePointer }, { "RtlDecodePointer", 4, s_EncodePointer },
     A(CreateThread, 24) { "_beginthreadex", -1, s_beginthreadex }, { "_beginthread", -1, s_beginthread }, A(SetWindowsHookExA, 16) A(SetWindowsHookExW, 16) A(SendMessageA, 16) A(SendMessageW, 16) A(SendDlgItemMessageA, 20) A(SendDlgItemMessageW, 20) A(SendInput, 12) A(GetRawInputData, 20)
-    A(IsWow64Process, 8) A(GetSystemInfo, 4) A(VirtualQuery, 12) A(VirtualQueryEx, 16)
+    A(IsWow64Process, 8) A(IsWow64Process2, 12) A(GetSystemInfo, 4) A(GetNativeSystemInfo, 4) A(VirtualQuery, 12) A(VirtualQueryEx, 16)
     A(GetWindowLongA, 8) A(GetWindowLongW, 8) A(SetWindowLongA, 12) A(SetWindowLongW, 12) A(GetClassLongA, 8) A(GetClassLongW, 8) A(SetClassLongA, 12) A(SetClassLongW, 12)
     { "RaiseException", 16, wow_s_RaiseException }, { "SetUnhandledExceptionFilter", 4, wow_s_SetFilter }, { "UnhandledExceptionFilter", 4, wow_s_CallFilter }, { "RtlUnwind", 16, wow_s_RtlUnwind },
     { "AddVectoredExceptionHandler", 8, wow_s_AddVeh }, { "RemoveVectoredExceptionHandler", 4, wow_s_RemoveVeh }, { "_setjmp", -1, wow_s_setjmp }, { "_setjmp3", -1, wow_s_setjmp }, { "setjmp", -1, wow_s_setjmp }, { "longjmp", -1, wow_s_longjmp },

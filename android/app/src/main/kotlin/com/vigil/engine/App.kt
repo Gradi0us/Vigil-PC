@@ -11,7 +11,8 @@ open class App : Application() {
         super.attachBaseContext(base)
         Look.initLanguage(base)
         if (android.os.Build.VERSION.SDK_INT < 29) return
-        if (getProcessName() == packageName || getProcessName().endsWith(":desk")) {
+        // PC runs its desktop in :desk. The PC reporting process never opens saves.
+        if ((getProcessName() == packageName && packageName != "com.vigil.pc") || getProcessName().endsWith(":desk")) {
             try { Saves.recover(this) } catch (e: Exception) {
                 android.widget.Toast.makeText(this, Look.t("Lỗi kiểm tra save · ", "Save check failed · ") + e.userText(),
                     android.widget.Toast.LENGTH_LONG).show()
@@ -28,6 +29,17 @@ open class App : Application() {
                 if (at > 0) Os.setenv(row.substring(0, at), row.substring(at + 1), true)
             }
         } catch (e: ErrnoException) { Log.w("vigil", "không đặt được biến môi trường", e) }
+        // Android does not provide resolv.conf. Preserve private DNS and
+        // restricted network modes by leaving those lookups to the OS.
+        try {
+            val cm = base.getSystemService(android.net.ConnectivityManager::class.java)
+            val link = cm?.activeNetwork?.let { cm.getLinkProperties(it) }
+            val servers = link?.takeUnless { it.isPrivateDnsActive }?.dnsServers.orEmpty()
+                .mapNotNull { it.hostAddress }.distinct().take(4)
+            Os.setenv("VIGIL_ANDROID_DNS", servers.joinToString(","), true)
+        } catch (e: Exception) {
+            Log.w("Vigil", "DNS configuration unavailable", e)
+        }
         Engine.load()
     }
 }

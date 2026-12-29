@@ -218,6 +218,7 @@ static bool fluid_present(Swap *s, u32 at, u64 target, bool timed, bool generate
         return false;
     }
     atomic_fetch_add(&fluid_sent,1);
+    if (generated) atomic_fetch_add(&fluid_generated_count,1);
     FluidWindow *out = fluid_window(&s->fluid,now_ns());
     if (out) { ++out->submitted; out->generated += generated; }
     return true;

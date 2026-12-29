@@ -58,9 +58,17 @@ object Launch {
         } catch (e: android.system.ErrnoException) { android.util.Log.w("Vigil", "Optics", e) }
     }
 
-    @JvmStatic fun intent(c: Context, exe: File, args: List<String>): Intent {
+    @JvmStatic fun intent(c: Context, exe: File, args: List<String>): Intent =
+        intent(c, exe, args, null)
+
+    internal fun intent(c: Context, exe: File, args: List<String>, driverMask: Int?, history: Boolean = false, dispatchOnly: Boolean = false, qaTemp: String? = null): Intent {
         val p = Store.prefs(c)
         val env = Store.env(c)
+        if (qaTemp != null && c.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
+            TempStorage.configure(c, env, qaTemp)
+        if (history && c.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
+            env["VIGIL_HISTORY"] = if (dispatchOnly) "dispatch" else "1"
+        if (driverMask != null) ProfileEnv.apply(env, driverMask)
         val percent = Store.renderRatio(env["VIGIL_OPT"])
         if (percent < 100) {
             val base = env.getValue("VIGIL_SCREEN")
@@ -74,7 +82,8 @@ object Launch {
             .putExtra(PlayActivity.SCREEN, env["VIGIL_SCREEN"])
             .putExtra(PlayActivity.PAD, p.getInt("pad", 0))
             .putExtra(PlayActivity.DRAG, p.getBoolean("drag", false))
-            .putExtra(PlayActivity.FPS, p.getBoolean("fps", false))
+            .putExtra(PlayActivity.FPS, Store.metricMode(c) > 0)
+            .putExtra("metric", Store.metricMode(c))
             .putExtra(PlayActivity.HINT, p.getBoolean("hint", true))
             .putExtra(PlayActivity.FLAGS, Store.flags(c).joinToString(" "))
     }

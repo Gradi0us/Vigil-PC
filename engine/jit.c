@@ -1614,6 +1614,7 @@ static bool native(const Insn *i) { // cửa API: gọi thẳng hàm C, không q
     if (wow_on) return false;                                           // tham số phải đổi từ khung 32 bit: nt_wow.c lo
     if ((u32)i->imm == 0xffffffffu) { w(branch_to(A_B, st_return)); return true; }
     void *fn = NULL;
+    if (opt_on(OPT_API_ERRORS)) return false;
     const char *name = native_info((u32)i->imm, &fn);
     if (!name || !fn) return false;
     if (!strcmp(name, "GetLastError") || !strcmp(name, "GetCurrentThreadId")) { // chỉ đọc TEB
@@ -1664,6 +1665,7 @@ static bool inline_cs(u64 target) {
     u32 id;
     memcpy(&id, (const void *)(target + (u64)lead + 1), sizeof id);
     void *fn = NULL;
+    if (opt_on(OPT_API_ERRORS)) return false;
     const char *name = native_info(id, &fn);
     if (!fn || !name) return false;
     if (!strncmp(name, "Rtl", 3)) name += 3;
@@ -2564,6 +2566,30 @@ static bool sse(const Insn *i) {
         r3((op == O_V_PHADDSW ? A_VSQADD : op == O_V_PHSUBSW ? A_VSQSUB : A_VSUB) | vs(lg), d, 0, 2);
         return true;
     }
+    case O_V_PHMINPOSUW:
+        // Lần một tìm min, lần hai tìm chỉ số nhỏ nhất trong các làn bằng min.
+        s = xs(i, 4);
+        r2(0x6e71a800u, 0, s); // UMINV H0, Vs.8H
+        vdup(1, 2, 0, 0);
+        r3(A_VCMEQ | vs(1), 2, s, 2);
+        lit_load(7, 0x0003000200010000ull, 0x0007000600050004ull, true);
+        r3(0x4ee01c00u, 2, 7, 2); // ORN: làn không khớp nhận 0xffff
+        r2(0x6e71a800u, 2, 2);
+        ins(1, 0, 1, 2, 0); vmov(d, 0);
+        return true;
+    case O_V_MPSADBW: {
+        // Accumulate directly unless the destination aliases a live source.
+        s = xs(i, 4);
+        int acc = (d == a || d == s) ? 0 : d;
+        for (int j = 0; j < 4; j++) {
+            int off = (k & 4) + j;
+            if (off) ext(3, a, a, off);
+            vdup(0, 2, s, (k & 3) * 4 + j);
+            r3(j ? 0x2e205000u : 0x2e207000u, acc, off ? 3 : a, 2); // UABAL / UABDL
+        }
+        vmov(d, acc);
+        return true;
+    }
     case O_V_PSADBW: s = xs(i, 4); r3(A_VUABD, 0, a, s); r2(A_VUADDLP, 0, 0); r2(A_VUADDLP | vs(1), 0, 0); r2(A_VUADDLP | vs(2), d, 0); return true;
     case O_V_PSIGNB: case O_V_PSIGNW: case O_V_PSIGND: {
         u32 z = vs(op - O_V_PSIGNB); s = xs(i, 4);
@@ -2686,7 +2712,7 @@ static bool in_lane(int op) { // lệnh 256 bit chỉ là hai lệnh 128 bit gi�
     case O_V_PSHUFD: case O_V_SHUFPS: case O_V_SHUFPD: case O_V_PSHUFHW: case O_V_PSHUFLW: case O_V_PSHUFB: case O_V_PALIGNR: case O_V_PSLLDQ: case O_V_PSRLDQ:
     case O_V_BLENDPS: case O_V_BLENDPD: case O_V_PBLENDW: case O_V_DPPS: case O_V_PSRLW: case O_V_PSRLD: case O_V_PSRLQ: case O_V_PSRAW: case O_V_PSRAD: case O_V_PSLLW: case O_V_PSLLD: case O_V_PSLLQ:
     case O_V_PMULHW: case O_V_PMULHUW: case O_V_PMULHRSW: case O_V_PMULUDQ: case O_V_PMULDQ: case O_V_PMADDWD: case O_V_PMADDUBSW: case O_V_PHADDSW: case O_V_PHSUBSW: case O_V_PHSUBW: case O_V_PHSUBD:
-    case O_V_PSADBW: case O_V_PSIGNB: case O_V_PSIGNW: case O_V_PSIGND: case O_V_PABSB: case O_V_PABSW: case O_V_PABSD: case O_V_PACKSSWB: case O_V_PACKSSDW: case O_V_PACKUSWB: case O_V_PACKUSDW:
+    case O_V_MPSADBW: case O_V_PSADBW: case O_V_PSIGNB: case O_V_PSIGNW: case O_V_PSIGND: case O_V_PABSB: case O_V_PABSW: case O_V_PABSD: case O_V_PACKSSWB: case O_V_PACKSSDW: case O_V_PACKUSWB: case O_V_PACKUSDW:
     case O_V_AESENC: case O_V_AESENCLAST: case O_V_AESDEC: case O_V_AESDECLAST: case O_V_PCLMULQDQ: return true;
     }
     return false;
@@ -2705,7 +2731,7 @@ static bool lanes(const Insn *i) { // dùng lại sse() cho cả hai nửa
     if (y) {
         int keep_a = asrc, keep_s = xsrc, r = hi_tmp();
         upper = r; asrc = ha; xsrc = hs;
-        switch (i->op) { case O_V_SHUFPD: case O_V_BLENDPD: t.imm >>= 2; break; case O_V_BLENDPS: t.imm >>= 4; break; }
+        switch (i->op) { case O_V_MPSADBW: t.imm >>= 3; break; case O_V_SHUFPD: case O_V_BLENDPD: t.imm >>= 2; break; case O_V_BLENDPS: t.imm >>= 4; break; }
         bool ok = sse(&t);
         upper = -1; asrc = keep_a; xsrc = keep_s; t.imm = i->imm;
         if (!ok) { asrc = xsrc = -1; return false; }
@@ -2905,7 +2931,7 @@ static bool vex(const Insn *i) {
         return true;
     }
     case O_V_COMISS: case O_V_COMISD: case O_V_TSS2SI: case O_V_TSD2SI: case O_V_SS2SI: case O_V_SD2SI: return sse(i);
-    case O_V_MASKMOVD: case O_V_MASKMOVQ: case O_V_GATHER: case O_V_CVTPS2PH: case O_V_AESKEYGEN: case O_V_MPSADBW: case O_V_PHMINPOSUW: case O_V_MASKMOV:
+    case O_V_MASKMOVD: case O_V_MASKMOVQ: case O_V_GATHER: case O_V_CVTPS2PH: case O_V_AESKEYGEN: case O_V_MASKMOV:
     case O_V_PCMPESTRM: case O_V_PCMPESTRI: case O_V_PCMPISTRM: case O_V_PCMPISTRI: return false;
     }
     if (i->dk != K_X) return y ? false : sse(i);
@@ -4464,13 +4490,13 @@ bool jit_init(void) {
     jit_detail = fl_detail();
     spin_light = opt_on(OPT_CPU_X15_SPIN);
     if (!map_space()) return false;
-    if (opt_on(OPT_CPU_CACHE)) {
+    if (opt_on(OPT_CPU_CACHE) && !opt_on(OPT_API_ERRORS)) {
         if (!split && !rx && opt_on(OPT_CPU_MAP)) {
             long page = sysconf(_SC_PAGESIZE);
             if (page >= 4096 && page <= 65536) map_page = (u32)page;
             opt_unit(OPT_CPU_MAP, "byte ánh xạ");
         }
-        u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, rcpc, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87), direct, tsc_self,
+        u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, rcpc, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, vg_cpu_disable, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87), direct, tsc_self,
                     st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit, marks_on, hash_look, dead_reg, sse_logic, iat_guess, lock_release, lock_inline,
                     edge_flags, zero_branch, pair_look, jit_detail, spin_light, lock_fast, lock_light, FRAME };
         cache_start(cache_hash(sizeof(Block) + sizeof(Slot) + split, o, sizeof o)); // bản tách cũ thiếu mốc lối phụ

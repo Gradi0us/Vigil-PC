@@ -21,7 +21,6 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import kotlin.math.abs
@@ -44,7 +43,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     private lateinit var screen: ScreenView
     private lateinit var box: FrameLayout
     private var keys: PadView? = null
-    private var corner: TextView? = null
+    private var corner: MetricOverlay? = null
     private var session: PlaySession? = null
     private var first = true
     private var visible = false
@@ -52,8 +51,12 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     private var started = false
     private var wide = 1280; private var high = 720
     private var drag = false                    // kéo ngón để di chuột tương đối, cho game góc nhìn thứ nhất
-    private var hint = true; private var hinted = 0; private var period = 16_666_667L
+    private var hint = true
+    @Volatile private var hinted = 0
+    private var metricMode = 0
+    private var period = 16_666_667L
     private var fps: FpsLog? = null
+    private var performanceRun: PerformanceRun? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -67,7 +70,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         box = FrameLayout(this)
         box.addView(screen, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         controls(PadView.Mode.entries.getOrElse(intent.getIntExtra(PAD, 0)) { PadView.Mode.NONE })
-        if (intent.getBooleanExtra(FPS, false)) toggleFps()
+        metricMode = intent.getIntExtra("metric", if (intent.getBooleanExtra(FPS, false)) 1 else 0).coerceIn(0, 2)
         setContentView(box)
         screen.requestFocus()
         fastScreen()
@@ -106,35 +109,73 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
             box.addView(it, 1, FrameLayout.LayoutParams(-1, -1))
         }
     }
-    private fun toggleFps() {
-        corner?.let { box.removeView(it); corner = null; return }
-        corner = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            setShadowLayer(4f, 0f, 0f, Color.BLACK)
-            textSize = 12f
-            box.addView(this, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+    private fun stopMetric() {
+        corner?.let { box.removeView(it) }
+        corner = null
+        fps?.stop()
+        fps = null
+    }
+    private fun startMetric() {
+        if (!started || !visible || fps != null) return
+        val exe = intent.getStringExtra(EXE) ?: return
+        if (metricMode == 0) {
+            val run = performanceRun ?: return
+            fps = FpsLog(this, exe, false, { hinted }, run, true) {}.also { it.start() }
+            return
         }
+        val d = resources.displayMetrics.density
+        val pad = (6 * d).roundToInt()
+        val panel = MetricOverlay(this).apply {
+            setOnApplyWindowInsetsListener { _, insets ->
+                translationX = (insets.displayCutout?.safeInsetLeft ?: 0).toFloat()
+                translationY = (insets.displayCutout?.safeInsetTop ?: 0).toFloat()
+                insets
+            }
+        }
+        corner = panel
+        box.addView(panel, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT).apply {
+            topMargin = pad
+            leftMargin = pad
+        })
+        fps = FpsLog(this, exe, metricMode == 2, { hinted }, performanceRun, false) { line ->
+            runOnUiThread { if (corner === panel) panel.update(line) }
+        }.also { it.start() }
+    }
+    private fun chooseMetric() {
+        GlassDialog(this).setTitle("Vigil Metric")
+            .setSingleChoiceItems(Store.metricLabels().toTypedArray(), metricMode) { dialog, i ->
+                dialog.dismiss()
+                if (i != metricMode) {
+                    metricMode = i
+                    when {
+                        i == 0 || corner == null -> { stopMetric(); startMetric() }
+                        else -> fps?.full = i == 2
+                    }
+                }
+            }.show()
     }
     @Suppress("DEPRECATION")
     private fun frame() {
         if (first) {
             first = false
+            performanceRun?.firstFrame()
             intent.getParcelableExtra<android.os.ResultReceiver>(READY)?.send(1, null)
             intent.removeExtra(READY)
         }
         if (!visible) return
         hinted = Engine.hint(hint, period)
-        fps?.tick(hinted)
-        corner?.let { if (it.text != fps?.line) it.text = fps?.line }
     }
-    override fun onResume() { super.onResume(); visible = true; Engine.background(false) }
-    override fun onPause() { visible = false; screen.releaseHardware(); Engine.background(true); super.onPause() }
+    override fun onResume() { super.onResume(); visible = true; Engine.background(false); startMetric() }
+    override fun onPause() { visible = false; stopMetric(); performanceRun?.checkpoint(); screen.releaseHardware(); Engine.background(true); super.onPause() }
     internal fun flushSession() {
         session?.flush()
         fps?.flush()
     }
     override fun onDestroy() {
         getSystemService(InputManager::class.java).unregisterInputDeviceListener(this)
+        // An explicit close may stop the guest before the final socket handshake.
+        if (isFinishing && started && applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
+            session?.flush()
         if (isFinishing) { stopService(Intent(this, KeepService::class.java)); if (started) Engine.stop() else android.os.Process.killProcess(android.os.Process.myPid()) } // tiến trình còn sạch cũng bỏ: lần sau cần biến môi trường mới
         super.onDestroy()
     }
@@ -148,10 +189,12 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         Launch.surfaceSize(screen, w, hh)
         val exe = intent.getStringExtra(EXE) ?: return finish()
         started = true
+        performanceRun = PerformanceReports.start(this, intent.getStringExtra(PerformanceReports.TITLE), exe, wide, high)
         Engine.hint(hint, period)
-        fps = FpsLog(this, exe)
         val active = if (packageName == "com.vigil.pc" || packageName == "com.vigil.engine") try {
-            PlaySession(Store.log(this), ::frame) { fps?.flush() }
+            PlaySession(Store.log(this), File(cacheDir, "last-guest.log").takeIf {
+                applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+            }, ::frame) { stopMetric(); performanceRun?.checkpoint("exit") }
         } catch (e: Exception) {
             started = false
             Toast.makeText(this, e.userText(), Toast.LENGTH_LONG).show()
@@ -159,8 +202,23 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         } else null
         session = active
         try { Store.lastRun(this).writeText(exe) } catch (_: java.io.IOException) { } // màn hình nền đọc để báo vì sao chương trình đóng
-        val r = Engine.start(exe, intent.getStringArrayExtra(ARGS), Store.root(this).path, Store.tmp(this).path, active?.channel ?: Store.log(this).path, intent.getStringExtra(FLAGS) ?: "") // biến môi trường đã đặt trong App
-        if (r != 0) { active?.flush(); Toast.makeText(this, EngineText.failure(r), Toast.LENGTH_LONG).show(); started = false; finish() }
+        // Debug-only fresh prefix for a single launch. Never rename the active C drive.
+        val isolated = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
+            android.system.Os.getenv("VIGIL_DIAG_FRESH") == "1"
+        val prefix = if (isolated) try {
+            java.nio.file.Files.createTempDirectory(cacheDir.toPath(), "guest-test-").toFile()
+        } catch (e: java.io.IOException) {
+            android.util.Log.e("Vigil", "Cannot create test prefix", e)
+            return finish()
+        } else null
+        val root = prefix?.resolve("c") ?: Store.root(this)
+        val tmp = prefix?.resolve("tmp") ?: Store.tmp(this)
+        if (prefix != null) {
+            if (!root.mkdir() || !tmp.mkdir()) return finish()
+            android.util.Log.i("Vigil", "Fresh guest prefix " + prefix.name)
+        }
+        val r = Engine.start(exe, intent.getStringArrayExtra(ARGS), root.path, tmp.path, active?.channel ?: Store.log(this).path, intent.getStringExtra(FLAGS) ?: "") // biến môi trường đã đặt trong App
+        if (r == 0) startMetric() else { performanceRun?.checkpoint("start_failed", r); active?.flush(); Toast.makeText(this, EngineText.failure(r), Toast.LENGTH_LONG).show(); started = false; finish() }
     }
     override fun surfaceDestroyed(h: SurfaceHolder) { Engine.surface(null) } // về khi khung đang chép đã xong
 
@@ -214,7 +272,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
             Look.t("Bàn phím ảo", "On-screen keyboard"),
             Look.t("Nút ảo · ${mode.label}", "Touch controls · ${mode.label}"),
             if (drag) Look.t("Cảm ứng · Kéo để xoay góc nhìn", "Touch · Drag to look around") else Look.t("Cảm ứng · Chạm để di chuyển", "Touch · Tap to move"),
-            if (corner != null) Look.t("Ẩn số FPS", "Hide FPS") else Look.t("Hiện số FPS", "Show FPS"),
+            "Vigil Metric · " + Store.metricLabels()[metricMode],
             if (hint) Look.t("Gợi ý hiệu năng · Bật ($hinted luồng)", "Performance hints on ($hinted threads)") else Look.t("Gợi ý hiệu năng · Tắt", "Performance hints off"),
             Look.t("Công tắc tối ưu đổi được ngay", "Change settings while playing"),
             Look.t("Ghi bảng tối ưu ra tệp", "Save optimization report"),
@@ -225,12 +283,18 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
                 0 -> { screen.openKeyboard() }
                 1 -> controls(PadView.Mode.entries[(mode.ordinal + 1) % PadView.Mode.entries.size])
                 2 -> { drag = !drag; screen.drag = drag; screen.cancel() }
-                3 -> toggleFps()
+                3 -> chooseMetric()
                 4 -> { hint = !hint; Engine.hint(hint, period) }
                 5 -> liveOpts()
                 6 -> report()
                 7 -> hardwareMenu()
-                8 -> Engine.stop()
+                8 -> {
+                    // stop() can terminate the process before onDestroy or the exit handshake.
+                    performanceRun?.checkpoint("user_exit")
+                    if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
+                        flushSession()
+                    Engine.stop()
+                }
             }
         }.show()
     }

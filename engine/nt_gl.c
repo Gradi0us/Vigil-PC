@@ -1,6 +1,7 @@
 // opengl32.dll của engine: OpenGL 1.1 tới 3.3 (core và compatibility) trên máy vẽ d3d_gfx.c.
 // Mọi ảnh, kể cả ảnh cửa sổ, nằm trong bộ nhớ theo đúng OpenGL: hàng 0 là đáy. Chỉ lúc đưa ra màn hình mới lật lại, nên glReadPixels, FBO, gl_FragCoord không cần xử lý riêng.
 // Hàm 1.1 xuất từ dll "opengl32"; hàm mở rộng nằm ở tên giả "vigl", chỉ lấy được qua wglGetProcAddress.
+#include "metric_api.h"
 #include "gl_slang.h"
 #include "gl_fmt.h"
 #include "toi_uu.h"
@@ -747,7 +748,13 @@ static u64 wgl_swap(Cpu *c) {
     u64 w = gdi_dc_window(arg(c, 0)); GL *g = cur; if (!g || !w || g->hwnd != w) return 1; if (!g->swap && !(g->swap = swap_new(g->d, w))) return 0; if (!fb_size(g)) return 0; GTex *src = g->col, *tmp = NULL; const GTexDesc *q = gtex_desc(src); if (q->samples > 1) { GTexDesc r = *q; r.samples = 1; tmp = gtex_new(g->d, &r, NULL); if (!tmp) return 0; gfx_resolve(g->g, tmp, 0, 0, src, 0, 0, q->fmt); src = tmp; }
     if (!g->flip) g->flip = prog_from(g, "#version 330\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}", "#version 330\nuniform sampler2D t0;out vec4 o;void main(){ivec2 z=textureSize(t0,0);ivec2 p=ivec2(gl_FragCoord.xy);o=vec4(texelFetch(t0,ivec2(p.x,z.y-1-p.y),0).rgb,1.0);}"); // lật trục y đúng một lần, ở đây
     if (g->flip) { GView *sv = plain_view(g, src, 0, 0, G_SRV), *rt = g->vback; gfx_targets(g->g, &rt, 1, NULL); VkViewport v = { 0, 0, (float)g->w, (float)g->h, 0, 1 }; gfx_viewports(g->g, &v, 1); GBlend b; memset(&b, 0, sizeof b); b.sample_mask = ~0u; b.rt[0].mask = 15; gfx_blend(g->g, &b); GDepth z; memset(&z, 0, sizeof z); gfx_depth(g->g, &z); GRaster r; memset(&r, 0, sizeof r); r.depth_clip = 1; gfx_raster(g->g, &r); gfx_input(g->g, NULL, 0); gfx_shader(g->g, SH_VS, g->flip->vs); gfx_shader(g->g, SH_GS, NULL); gfx_shader(g->g, SH_PS, fs_get(g, g->flip, 0, false)); gfx_topology(g->g, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0, false); if (sv) gfx_srv(g->g, SH_PS, 0, sv); gfx_draw(g->g, 3, 1, 0, 0); gfx_srv(g->g, SH_PS, 0, NULL); if (sv) gview_free(sv); }
-    if (tmp) gtex_free(tmp); u32 r = gfx_present(g->g, g->swap, g->back, wf_get(w)->interval); g->frames++; frame_present(); return !(r >> 31);
+    if (tmp) gtex_free(tmp);
+    // gfx_present -> swap_present_image owns the frame boundary for GL
+    // and D3D alike. A second tick here doubles FPS and halves ADPF periods.
+    u32 r = gfx_present(g->g, g->swap, g->back, wf_get(w)->interval);
+    g->frames++;
+    if (!r) METRIC_API(2);
+    return !(r >> 31);
 }
 static u64 wgl_interval(Cpu *c) { if (I32(0) < -1) return 0; GL *g = cur; if (g && g->hwnd) wf_get(g->hwnd)->interval = abs(I32(0)); return 1; } static u64 wgl_getint(Cpu *c) { (void)c; GL *g = cur; return g && g->hwnd ? (u64)wf_get(g->hwnd)->interval : 1; }
 static u64 wgl_exts(Cpu *c) { (void)c; return (u64)"WGL_ARB_extensions_string WGL_EXT_extensions_string WGL_ARB_create_context WGL_ARB_create_context_profile WGL_ARB_pixel_format WGL_EXT_swap_control WGL_ARB_multisample WGL_ARB_framebuffer_sRGB "; }
