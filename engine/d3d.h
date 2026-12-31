@@ -113,7 +113,7 @@ void swap_wait_latency(Swap *s, int frames);        // chờ tới khi không qu
 
 // ======== shader -> SPIR-V ========
 enum { SH_VS, SH_HS, SH_DS, SH_GS, SH_PS, SH_CS, SH_AS, SH_MS, SH_STAGES };
-enum { RES_CBV, RES_SRV, RES_UAV, RES_SAMPLER };
+enum { RES_CBV, RES_SRV, RES_UAV, RES_SAMPLER, RES_VS_BUFFER };
 enum { DIM_NONE, DIM_TBUF, DIM_RAW, DIM_STRUCT, DIM_1D, DIM_1DA, DIM_2D, DIM_2DA, DIM_2DMS, DIM_2DMSA, DIM_3D, DIM_CUBE, DIM_CUBEA };
 typedef struct {
     u8 cls, dim, comp;                              // comp: 0 float, 1 int, 2 uint (texture và typed buffer)
@@ -144,6 +144,10 @@ typedef struct { u32 stream; const char *name; u32 index; u8 start, count, slot;
 // Four draw words + four words/register fit seven inputs in the portable
 // 128-byte push range. Wider signatures use an immutable raw SRV instead.
 enum { VS_FETCH_INLINE=7, VS_FETCH_MAX=32 };
+// Private descriptors of a vertex shader lowered to compute. Indices here
+// are independent of the application's t0..127 and u0..63 registers.
+enum { VS_BUF_OUT, VS_BUF_ARGS, VS_BUF_IB, VS_BUF_META, VS_BUF_FETCH,
+       VS_BUF_COUNT = VS_BUF_FETCH + VS_FETCH_MAX };
 typedef struct { char name[32]; u8 index, reg, mask, used, sysval, type, stream; } ShElem; // type: 1 uint, 2 int, 3 float. sysval: số D3D_NAME (1 POSITION, 2 CLIP, 3 CULL, 4 RT_INDEX, 5 VP_INDEX, 6 VERTEXID, 8 INSTANCEID, 64 TARGET, 65 DEPTH, 66 COVERAGE...)
 typedef struct {
     u32 *code; size_t words;                        // SPIR-V 1.6 (Vulkan 1.3). malloc, dùng shader_free
@@ -152,13 +156,13 @@ typedef struct {
     u32 local[3];                                   // CS: numthreads
     u32 cp_in, cp_out, domain, partition, out_prim; // HS, DS
     u32 gs_sum_kind, gs_sum_word, gs_sum_value, gs_sum_slot, ticket_word, ticket_bias, ticket_step;
-    u16 tess_triangles; // Per integer triangle patch; 0 unknown, 0xffff mapped factors.
-    u8 tess_factor_map; // Two bits for each of the three outer lanes and the inner lane.
+    u16 tess_triangles, tess_vertices; // Per integer patch; 0 unknown, 0xffff mapped factors.
+    u16 tess_factor_map; // Two bits per outer/inner lane. Bit 12 denotes quad.
     u32 gs_in, gs_out, gs_max;                      // GS
     bool early_z, writes_depth, writes_coverage, sample_rate, vs_uav_compute;
     u8 tess_lanes; // bit mask of the outer factors in one float4
     u8 tess_activity; // 0 unknown, 1 statically culled, 2 statically active, 3+slot for cb[PrimitiveID].x
-    u8 fetch_n, fetch_reg[VS_FETCH_MAX], fetch_slot[VS_FETCH_MAX], fetch_type[VS_FETCH_MAX], fetch_meta_slot;
+    u8 fetch_n, fetch_reg[VS_FETCH_MAX], fetch_type[VS_FETCH_MAX];
     u8 replay_regs; // Physical float4 records, independent of packed signature length.
     char err[256];
 } Shader;

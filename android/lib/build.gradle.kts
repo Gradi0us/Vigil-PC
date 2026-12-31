@@ -17,6 +17,11 @@ android {
     kotlinOptions { jvmTarget = "17" }
     sourceSets.getByName("main").res.srcDirs("../app/src/main/res")
     sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("runtimeAssets"))
+    sourceSets.getByName("main").jniLibs.srcDir(project(":app").layout.buildDirectory.dir("generated/vigilpc"))
+}
+
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
+    dependsOn(":app:packageVigilPc")
 }
 
 val runtimeAssets by tasks.registering(Copy::class) {

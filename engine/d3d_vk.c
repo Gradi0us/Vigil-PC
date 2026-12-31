@@ -62,6 +62,7 @@ static inline void fp_leave(u64 v) {
 #include "picture.h"
 void gui_native_picture(void *window, Picture area) __attribute__((weak));
 void *gui_native_window(u64 hwnd) __attribute__((weak)); void gui_native_release(void) __attribute__((weak));
+bool gui_native_matches(const void *window) __attribute__((weak));
 
 static PFN_vkGetInstanceProcAddr gipa;
 static Dev the_dev, *ready;
@@ -210,7 +211,72 @@ static void features_ask(Dev *d, const VkExtensionProperties *e, u32 n) {
     d->fill_modes = d->f.fillModeNonSolid; d->bc = d->f.textureCompressionBC;
 }
 
-static PFN_vkVoidFunction dev_proc(Dev *d, const char *name) { // tên lõi, rồi KHR, rồi EXT
+// Vulkan 1.2 trên một số máy không có VK_KHR_copy_commands2. Các lệnh nội bộ
+// không nối pNext. Chuyển từng vùng để giữ nguyên pitch, lớp, mip và layout.
+#define COPY_COMMANDS(X) X(CopyBuffer) X(CopyImage) X(CopyBufferToImage) X(CopyImageToBuffer) X(BlitImage) X(ResolveImage)
+#define COPY_PTR(name) static PFN_vkCmd##name legacy_##name;
+COPY_COMMANDS(COPY_PTR)
+#undef COPY_PTR
+
+static VKAPI_ATTR void VKAPI_CALL copy1_CopyBuffer(VkCommandBuffer cmd, const VkCopyBufferInfo2 *i) {
+    for (u32 k = 0; k < i->regionCount; k++) {
+        const VkBufferCopy2 *r = &i->pRegions[k];
+        const VkBufferCopy v = { r->srcOffset, r->dstOffset, r->size };
+        legacy_CopyBuffer(cmd, i->srcBuffer, i->dstBuffer, 1, &v);
+    }
+}
+static VKAPI_ATTR void VKAPI_CALL copy1_CopyImage(VkCommandBuffer cmd, const VkCopyImageInfo2 *i) {
+    for (u32 k = 0; k < i->regionCount; k++) {
+        const VkImageCopy2 *r = &i->pRegions[k];
+        const VkImageCopy v = { r->srcSubresource, r->srcOffset, r->dstSubresource, r->dstOffset, r->extent };
+        legacy_CopyImage(cmd, i->srcImage, i->srcImageLayout, i->dstImage, i->dstImageLayout, 1, &v);
+    }
+}
+static VKAPI_ATTR void VKAPI_CALL copy1_CopyBufferToImage(VkCommandBuffer cmd, const VkCopyBufferToImageInfo2 *i) {
+    for (u32 k = 0; k < i->regionCount; k++) {
+        const VkBufferImageCopy2 *r = &i->pRegions[k];
+        const VkBufferImageCopy v = { r->bufferOffset, r->bufferRowLength, r->bufferImageHeight, r->imageSubresource, r->imageOffset, r->imageExtent };
+        legacy_CopyBufferToImage(cmd, i->srcBuffer, i->dstImage, i->dstImageLayout, 1, &v);
+    }
+}
+static VKAPI_ATTR void VKAPI_CALL copy1_CopyImageToBuffer(VkCommandBuffer cmd, const VkCopyImageToBufferInfo2 *i) {
+    for (u32 k = 0; k < i->regionCount; k++) {
+        const VkBufferImageCopy2 *r = &i->pRegions[k];
+        const VkBufferImageCopy v = { r->bufferOffset, r->bufferRowLength, r->bufferImageHeight, r->imageSubresource, r->imageOffset, r->imageExtent };
+        legacy_CopyImageToBuffer(cmd, i->srcImage, i->srcImageLayout, i->dstBuffer, 1, &v);
+    }
+}
+static VKAPI_ATTR void VKAPI_CALL copy1_BlitImage(VkCommandBuffer cmd, const VkBlitImageInfo2 *i) {
+    for (u32 k = 0; k < i->regionCount; k++) {
+        const VkImageBlit2 *r = &i->pRegions[k];
+        const VkImageBlit v = { r->srcSubresource, { r->srcOffsets[0], r->srcOffsets[1] }, r->dstSubresource, { r->dstOffsets[0], r->dstOffsets[1] } };
+        legacy_BlitImage(cmd, i->srcImage, i->srcImageLayout, i->dstImage, i->dstImageLayout, 1, &v, i->filter);
+    }
+}
+static VKAPI_ATTR void VKAPI_CALL copy1_ResolveImage(VkCommandBuffer cmd, const VkResolveImageInfo2 *i) {
+    for (u32 k = 0; k < i->regionCount; k++) {
+        const VkImageResolve2 *r = &i->pRegions[k];
+        const VkImageResolve v = { r->srcSubresource, r->srcOffset, r->dstSubresource, r->dstOffset, r->extent };
+        legacy_ResolveImage(cmd, i->srcImage, i->srcImageLayout, i->dstImage, i->dstImageLayout, 1, &v);
+    }
+}
+
+static PFN_vkVoidFunction dev_proc(Dev *d, const char *name) {
+    // Trên driver 1.2 chỉ dùng tên KHR khi đã bật phần mở rộng.
+    if (d->api < VK_API_VERSION_1_3) {
+#define COPY_PROC(op) \
+        if (!strcmp(name, "vkCmd" #op "2")) { \
+            if (dev_ext(d, "VK_KHR_copy_commands2")) { \
+                PFN_vkVoidFunction f = d->vkGetDeviceProcAddr(d->h, "vkCmd" #op "2KHR"); \
+                if (f) return f; \
+            } \
+            legacy_##op = (PFN_vkCmd##op)d->vkGetDeviceProcAddr(d->h, "vkCmd" #op); \
+            return legacy_##op ? (PFN_vkVoidFunction)copy1_##op : NULL; \
+        }
+        COPY_COMMANDS(COPY_PROC)
+#undef COPY_PROC
+#undef COPY_COMMANDS
+    }
     char t[96]; PFN_vkVoidFunction f = d->vkGetDeviceProcAddr(d->h, name);
     for (int i = 0; !f && i < 2; i++) { snprintf(t, sizeof(t), "%s%s", name, i ? "EXT" : "KHR"); f = d->vkGetDeviceProcAddr(d->h, t); }
     return f;
@@ -647,7 +713,7 @@ static void spv_open(void) { // giữ spv_mu
 }
 u64 spv_opts_key(const ShOpts *o) {
     if (o->xfb && o->so_count) return 0;
-    u32 v[16] = { o->push_size, o->demote, o->sample_shading, o->point_size, o->float_controls, o->xfb, opt_on(OPT_GPU_SPV), (o->vs_uav_compute ? 7u | (1u << 10) : 6u) }; memcpy(v + 8, o->spec, sizeof o->spec); u64 h = hash_of((const u8 *)v, sizeof v); return h ? h : 1;
+    u32 v[16] = { o->push_size, o->demote, o->sample_shading, o->point_size, o->float_controls, o->xfb, opt_on(OPT_GPU_SPV), (o->vs_uav_compute ? 8u | (1u << 10) : 6u) }; memcpy(v + 8, o->spec, sizeof o->spec); u64 h = hash_of((const u8 *)v, sizeof v); return h ? h : 1;
 }
 static void spv_key(const void *blob, size_t n, u64 salt, u64 k[2]) { k[0] = hash_of(blob, n) ^ salt * 0x9E3779B97F4A7C15ull; u64 h = salt ^ 0xD6E8FEB86659FD93ull ^ n; const u8 *p = blob; for (; n >= 8; p += 8, n -= 8) { u64 w; memcpy(&w, p, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 33; } for (; n; n--) h = (h ^ *p++) * 0xc4ceb9fe1a85ec53ull; k[1] = h; }
 bool spv_cache_get(const void *blob, size_t n, u64 salt, Shader *out) {
@@ -893,7 +959,8 @@ static bool alloc_piece(bool target, Dev *d, const VkMemoryRequirements *q, int 
             // Vừa đủ cho đích đầu, vẫn cho phép cắt lại khi hết đời.
             block_new(d, p, t, size, VK_NULL_HANDLE, VK_NULL_HANDLE, address, false, &k);
         }
-        if (!k && alone) block_new(d, NULL, t, size, dedicated ? image : VK_NULL_HANDLE, dedicated ? buffer : VK_NULL_HANDLE, address, kind != MEM_GPU || direct, &k);
+        // VkMemoryDedicatedAllocateInfo đòi đúng cỡ ảnh. Chỉ mảnh dùng chung mới cần đệm.
+        if (!k && alone) block_new(d, NULL, t, dedicated && image ? q->size : size, dedicated ? image : VK_NULL_HANDLE, dedicated ? buffer : VK_NULL_HANDLE, address, kind != MEM_GPU || direct, &k);
         if (one && !alone) full = block_size(p, size, kind != MEM_GPU && full > 8ull << 20 ? 8ull << 20 : full); // vùng tạm: khối nhỏ thì dễ trống hẳn để trả
         if (opt_on(OPT_MEM_DYNAMIC) && !alone) {
             u64 limit = ram_max(Z_VK) / (kind == MEM_GPU ? 64 : 256);
@@ -1135,16 +1202,20 @@ typedef struct {
     u32 middle;
     bool compute, missed, throttled;
 } FluidJob;
+// Independent of the output surface and dimensions. Keep only this small
+// program across surface churn. Never keep its frame buffers or history.
+typedef struct {
+    VkDescriptorSetLayout bindings;
+    VkPipelineLayout layout;
+    VkPipeline pipe;
+} FluidProgram;
 typedef struct {
     FluidJob jobs[FRAMES];
     Frame stats[FRAMES];
     VkBuffer buf;
     GpuMem mem;
-    VkDescriptorSetLayout bindings;
     VkDescriptorPool pool;
     VkDescriptorSet set[FRAMES];
-    VkPipelineLayout layout;
-    VkPipeline pipe;
     VkQueryPool query;
     u32 bits, depth, width, height;
     u64 previous, gap;
@@ -1172,6 +1243,7 @@ struct Swap {
     FluidMeter fluid;
     u64 fluid_reported;
     FluidGpu *fm;
+    FluidProgram fluid_program;
     bool requested, copy_warned;
     _Atomic bool fm_stale;
     void *window; bool native; VkSurfaceKHR surface; VkSwapchainKHR chain; VkImage img[IMAGES]; VkSemaphore done[IMAGES]; u32 img_n, cw, ch; VkFormat cfmt; int cinterval; bool clinear, stale; VkSurfaceTransformFlagBitsKHR cturn; VkImage mid; GpuMem midmem; // clinear: ảnh nguồn đọc ra ánh sáng tuyến tính, nên đích phải là dạng sRGB. mid: ảnh sRGB trung gian khi surface không có dạng đó
@@ -1464,10 +1536,12 @@ static void chain_drop(Swap *s, bool whole) {
     np_drop(s);
 #endif
     fluid_destroy(s);
+    if (!s->requested) fluid_program_drop(s);
     for (u32 i = 0; i < s->img_n; i++) if (s->done[i]) { d->vkDestroySemaphore(d->h, s->done[i], NULL); s->done[i] = VK_NULL_HANDLE; }
     s->img_n = 0;
     if (s->mid) { d->vkDestroyImage(d->h, s->mid, NULL); gpu_free(d, &s->midmem); s->mid = VK_NULL_HANDLE; }
     if (whole && s->surface) { IFN(vkDestroySurfaceKHR)(d->inst, s->surface, NULL); s->surface = VK_NULL_HANDLE; }
+    if (whole) { s->window = NULL; s->due = 0; }
 }
 static VkResult mid_make(Swap *s, u32 w, u32 h, VkFormat f) {
     Dev *d = s->d; VkImageCreateInfo i = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f, .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
@@ -1537,6 +1611,7 @@ static VkResult chain_make(Swap *s, u32 w, u32 h, int interval, bool linear) {
     s->cw = w; s->ch = h; s->cturn = c.currentTransform; s->cfmt = pick.format; s->cinterval = interval > 0; s->clinear = linear; s->stale = false;
     if (s->requested && (!motion || !fluid_make(s,s->img_n-c.minImageCount))) {
         fluid_destroy(s);
+        fluid_program_drop(s);
         fprintf(stderr,"Vigil FluidMotion 2× -> 1×: thiếu bộ nhớ, định dạng, ảnh hoặc luồng trình (format=%d)\n",s->cfmt);
     }
     return 0;
@@ -1594,17 +1669,24 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
             if ((r = mid_make(s, s->cw, s->ch, s->fallback_gamma))) { chain_drop(s, false); return r; }
         }
         // Luồng trình cần tiến được để trả ảnh cho acquire.
-        do {
-            r = d->vkAcquireNextImageKHR(d->h, s->chain, s->fm ? 5000000ull : ~0ull, f->got, VK_NULL_HANDLE, &at);
-            if (s->fm && (r == VK_TIMEOUT || r == VK_NOT_READY) && s->fm_stale)
-                r = VK_ERROR_OUT_OF_DATE_KHR;
-        } while (s->fm && (r == VK_TIMEOUT || r == VK_NOT_READY));
+        // An Android consumer can disappear while waiting for a free image.
+        // Bound that wait and check ownership only on timeout, not per frame.
+        const u64 acquire_ns = s->fm ? 5000000ull : gui_native_matches ? 33000000ull : ~0ull;
+        for (;;) {
+            r = d->vkAcquireNextImageKHR(d->h, s->chain, acquire_ns, f->got, VK_NULL_HANDLE, &at);
+            if (r != VK_TIMEOUT && r != VK_NOT_READY) break;
+            if (gui_native_matches && !gui_native_matches(s->window)) {
+                r = VK_ERROR_SURFACE_LOST_KHR;
+                break;
+            }
+            if (s->fm && s->fm_stale) { r = VK_ERROR_OUT_OF_DATE_KHR; break; }
+            if (!s->fm && !gui_native_matches) break;
+        }
         MARK("trinh: co anh man hinh", at, s->img_n);
         if (r == VK_SUBOPTIMAL_KHR) r = 0; // vkQueuePresentKHR cũng sẽ báo; xét một lần ở đó
         if (r != VK_ERROR_OUT_OF_DATE_KHR || turn_) break;
         s->stale = true;
     }
-    if (r == VK_ERROR_SURFACE_LOST_KHR) { chain_drop(s, true); return 0; } // lần trình sau mở lại
     if (r) return r;
 #ifdef __ANDROID__
     if(s->np && !s->np->disabled && s->np->measured[s->head%FRAMES])
@@ -1690,7 +1772,7 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     if (requested && (!r || r == VK_SUBOPTIMAL_KHR)) atomic_fetch_add(&fluid_sent,1);
     if ((!r || r == VK_SUBOPTIMAL_KHR) && gui_native_picture) gui_native_picture(s->window, area);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && chain_moved(s))) s->stale = true;
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) r = 0;
+    if (r == VK_SUBOPTIMAL_KHR) r = 0;
     if (!r && s->told) s->told(s->who); // vkAcquireNextImageKHR đã giữ nhịp
     return r;
 }
@@ -1751,6 +1833,7 @@ void swap_free(Swap *s) {
     while (s->threaded) pthread_cond_wait(&s->cv, &s->m);
     pthread_mutex_unlock(&s->m);
     chain_drop(s, true); if (s->native && gui_native_release) gui_native_release();
+    fluid_program_drop(s);
     cache_tick(d, true);
     for (int i = 0; i < FRAMES; i++) {
         Frame *f = &s->f[i];
@@ -1779,12 +1862,25 @@ u32 swap_present_image(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt,
     if (s->native) { // Android thu lại cửa sổ khi ứng dụng xuống nền, rồi đưa cửa sổ khác lúc quay lên
         void *w = gui_native_window ? gui_native_window(s->hwnd) : NULL;
         if (w != s->window) chain_drop(s, true);
+        if (gui_native_window && !w) { fp_leave(fp); return DXGI_STATUS_OCCLUDED; }
         if (!s->surface && !window_open(s)) { fp_leave(fp); return DXGI_STATUS_OCCLUDED; }
     }
     cache_tick(s->d, false);
     if (fl_on() || gpu_dem || atomic_load_explicit(&ram_stats, memory_order_relaxed) || opt_on(OPT_MEM_PREPARE)) time_close(s->d);
     frame_present();
     VkResult r = s->surface ? present_driver(s, src, layout, fmt, w, h, interval, (u32)ww, (u32)wh, sampled, samples) : present_copy(s, src, layout, fmt, w, h, interval);
+    // A withdrawn surface can fail at creation, acquisition or presentation.
+    // Preserve the device and let a newly attached surface rebuild the chain.
+    if (s->native && r == VK_ERROR_SURFACE_LOST_KHR) {
+        chain_drop(s, true);
+        fp_leave(fp);
+        return DXGI_STATUS_OCCLUDED;
+    }
+    if (s->native && r == VK_ERROR_OUT_OF_DATE_KHR) {
+        s->stale = true;
+        fp_leave(fp);
+        return DXGI_STATUS_OCCLUDED;
+    }
     fp_leave(fp);
     if (r) { vet_check(r, "present"); log_api("swap_present: %d", r); }
     return r == 0 ? D3D_OK : r == VK_ERROR_DEVICE_LOST ? DXGI_ERROR_DEVICE_REMOVED : r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY ? E_OUTOFMEMORY : DXGI_ERROR_INVALID_CALL;

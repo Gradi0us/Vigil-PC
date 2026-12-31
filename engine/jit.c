@@ -211,17 +211,11 @@ static inline int jtime_switch(int next) {
 }
 // Linux trả về IminLine và DminLine nhỏ nhất trên các nhân. Dùng bước chung cho cả hai.
 // Khi ánh xạ kép, dọn dữ liệu qua địa chỉ ghi và bỏ lệnh cũ qua địa chỉ chạy.
-static unsigned line_step;
+static ArmCodeCache code_cache;
 static void clear_cache(u64 at, u64 n) {
     if (!n) return;
     int prev = jtime_switch(JT_CLEAR);
-    u64 first_line = at & ~(u64)(line_step - 1);
-    for (u64 p = first_line; p < at + n; p += line_step)
-        __asm__ volatile("dc cvau, %0" :: "r"(p - rx) : "memory");
-    __asm__ volatile("dsb ish" ::: "memory");
-    for (u64 p = first_line; p < at + n; p += line_step)
-        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
-    __asm__ volatile("dsb ish\nisb" ::: "memory");
+    arm_publish_code(code_cache, at - (u64)rx, at, n);
     jtime_switch(prev);
 }
 
@@ -1335,11 +1329,29 @@ static bool bits(const Insn *i) {
         return true;
     }
     case O_TZCNT: case O_LZCNT: {
-        if (sz < 4 || LO) return false;
         if (has_mem(i)) E = ea(i, LG(sz));
-        int s = get(i->sk, i->s, sz, 0), d = G(i->d);
+        int s = get(i->sk, i->s, sz, 0), d = sz == 2 ? 2 : G(i->d);
+        if (sz == 2) {
+            // TZCNT dừng ở bit 16 kể cả khi nửa trên còn rác. LZCNT trừ 16 số 0 đã thêm.
+            if (op == O_TZCNT) logi(4, 1, 1, s, 1u << 16);
+            else ubfx(1, s, 0, 16);
+            s = 1;
+        }
         if (op == O_TZCNT) { r2(A_RBIT | SF(sz), 1, s); s = 1; }
         r2(A_CLZ | SF(sz), d, s);
+        if (sz == 2) {
+            if (op == O_LZCNT) addi(4, true, false, d, d, 16);
+            put(i, d);
+        }
+        if (LO) {
+            // CF khi đếm đủ độ rộng (nguồn bằng 0). Các trường hợp khác cộng 0 để lấy ZF và xoá CF.
+            if (LO & LC) {
+                addi(4, true, true, ZR, d, sz * 8);
+                r2(A_CCMNI | NE << 12, 2, d); // ccmn Wd, #0, #2, ne
+            } else r3(A_ANDS, ZR, d, d);
+            made(N_ADD);
+            if (LO & LP) mov_imm(4, RPF, 1);
+        }
         return true;
     }
     case O_POPCNT: {
@@ -1433,6 +1445,27 @@ static bool bmi(const Insn *i) {
         return true;
     }
     case O_ANDN: r3((LO ? 0x6a200000u : A_BIC) | SF(sz), d, s, v); cf = false; break;
+    case O_BEXTR: {
+        // ARM shifts wrap modulo width. x86 instead returns zero for a large
+        // start and keeps all remaining bits for a large length. Read both
+        // control bytes before writing d, which may alias either operand.
+        ubfx(1, v, 0, 8); ubfx(2, v, 8, 8);
+        r3(A_LSRV | SF(sz), 3, s, 1);
+        addi(4, true, true, ZR, 1, sz * 8);
+        csel(A_CSEL, sz, 3, 3, ZR, CC);
+        w(A_MOVN | SF(sz) | 1);
+        r3(A_LSLV | SF(sz), 1, 1, 2);
+        addi(4, true, true, ZR, 2, sz * 8);
+        csel(A_CSEL, sz, 1, 1, ZR, CC);
+        r3((LO ? 0x6a200000u : A_BIC) | SF(sz), d, 3, 1);
+        if (LO) {
+            made(N_LOGIC); set_pf(d);
+            if (LO & LN) { // Preserve the interpreter's choice of zero for undefined SF.
+                cset(1, EQ); shi(4, LSL, RNZ, 1, 30); canon = true; nat = N_NONE;
+            }
+        } else nat = N_NONE;
+        return true;
+    }
     case O_BZHI: // giữ v bit thấp; v từ cỡ toán hạng trở lên thì giữ hết và CF = 1
         ubfx(1, v, 0, 8); w(A_MOVN | SF(8) | 2);
         r3(A_LSLV | SF(sz), 2, 2, 1); addi(4, true, true, ZR, 1, sz * 8 - 1);
@@ -2020,7 +2053,7 @@ static bool integer(const Insn *i) {
     case O_MUL: case O_IMUL: case O_IMUL2: case O_IMUL3: return muls(i);
     case O_DIV: case O_IDIV: return divs(i);
     case O_BT: case O_BTS: case O_BTR: case O_BTC: case O_BSF: case O_BSR: case O_TZCNT: case O_LZCNT: case O_POPCNT: return bits(i);
-    case O_ANDN: case O_BLSI: case O_BLSR: case O_BLSMSK: case O_BZHI: case O_MULX: case O_RORX: case O_SARX: case O_SHLX: case O_SHRX: case O_ADCX: case O_ADOX: return bmi(i);
+    case O_ANDN: case O_BEXTR: case O_BLSI: case O_BLSR: case O_BLSMSK: case O_BZHI: case O_MULX: case O_RORX: case O_SARX: case O_SHLX: case O_SHRX: case O_ADCX: case O_ADOX: return bmi(i);
     case O_BSWAP: if (sz < 4) return false; r2(sz == 8 ? A_REVX : A_REVW, G(i->d), G(i->d)); return true;
     case O_MOVBE: {
         E = ea(i, lg);
@@ -4447,7 +4480,11 @@ bool jit_init(void) {
     if (enter) return true;
     smc_on = opt_on(OPT_CPU_SMC) && vm_jit_pin && vm_smc_code && vm_smc_watch;
     const char *dem = cs_samples ? getenv("VIGIL_DEM") : NULL;
-    if (dem && !strcmp(dem, "1") && opt_on(OPT_CPU_JTIME)) {
+    // Startup-only QA can end before the first Present. Reuse the existing
+    // initializer-thread timers without enabling address/lock tracing.
+    const char *startup = getenv("VIGIL_HISTORY");
+    if ((startup && !strcmp(startup, "1")) ||
+        (dem && !strcmp(dem, "1") && opt_on(OPT_CPU_JTIME))) {
         u64 freq;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
         atomic_store(&jit_freq, freq);
@@ -4456,7 +4493,7 @@ bool jit_init(void) {
     ArmCaps caps = host_caps();
     unsigned long ctr = 0;
     if (!getenv("VG_NO_CTR_EL0")) __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    line_step = cache_step(ctr);
+    code_cache = arm_code_cache(ctr, getenv("VG_FULL_CACHE_SYNC") != NULL);
     lse = caps.lse; crc = caps.crc; aes = caps.aes; pmull = caps.pmull; sha2 = caps.sha2;
     const char *mode = getenv("VG_TSO_MODE");
     rcpc = caps.rcpc;
@@ -4502,6 +4539,9 @@ bool jit_init(void) {
         cache_start(cache_hash(sizeof(Block) + sizeof(Slot) + split, o, sizeof o)); // bản tách cũ thiếu mốc lối phụ
         caching = true; opt_unit(OPT_CPU_CACHE, "lệnh x86");
     }
+    if (startup && !strcmp(startup, "1"))
+        fprintf(stderr, "[R315CPU] cache=%d strict=%d tso=%d\n",
+                (int)caching, (int)strict, (int)tso);
     if (opt_on(OPT_CPU_AHEAD_ENABLE) && module_at) {
         opt_unit(OPT_CPU_AHEAD_ENABLE, "khối đã dùng");
         pthread_t worker;

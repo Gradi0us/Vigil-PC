@@ -52,6 +52,15 @@ class CpuReport(unittest.TestCase):
         self.assertEqual((result["fps"], result["count"], result["p95_ms"]), (20,400,50))
         self.assertEqual(result["per_second"], [20]*20)
 
+    def test_surface_p95_exact_rank(self):
+        start, end = self.n, self.n+20_000_000_000
+        # 19 normal gaps and a single stall in the measurement window.
+        times = [start-1, *(start+i*50_000_000 for i in range(20)), start+1_100_000_000, end]
+        lines = "".join(f"1 {x} 5\n" for x in times)
+        self.path.write_text(f"{start} {start}\n{end} {end}\n" + lines)
+        result = presented(self.path)
+        self.assertEqual((result["p95_ms"], result["max_ms"]), (50, 150))
+
     def test_comparison_window(self):
         start, end = self.n, self.n+36_000_000_000
         times = range(start-50_000_000,end+50_000_001,50_000_000)

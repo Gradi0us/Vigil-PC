@@ -323,7 +323,8 @@ static u32 vs_compute_vertex(C *c, u32 id) {
     Spv *m = &c->m;
     u32 u = ty(c, U_, 1);
     u32 off = load(c, u, push_ptr(c, spv_u(m, 0)));
-    u32 stride = op2(c, SpvOpBitwiseAnd, U_, 1, load(c,u,push_ptr(c,spv_u(m,1))), spv_u(m,7));
+    // Bit 0 requests strip-cut expansion. The index width itself is 0, 2 or 4.
+    u32 stride = op2(c, SpvOpBitwiseAnd, U_, 1, load(c,u,push_ptr(c,spv_u(m,1))), spv_u(m,6));
     // Direct draws bind the null SRV here; indirect draws read StartIndexLocation
     // from the fourth word of the GPU-generated dispatch record.
     u32 ptr = SPV_VAL(m, SpvOpAccessChain, spv_ptr(m, SpvStorageClassStorageBuffer, u),
@@ -372,7 +373,7 @@ static Res *find_res(C *c, int cls, const Opnd *o) { for (int k = 0; k < c->nres
 static u32 push_ptr(C *c, u32 word) { // con trỏ tới một u32 trong push constant
     Spv *m = &c->m;
     if (!c->pcv) {
-        u32 u = ty(c, U_, 1), a = spv_id(m), s = spv_id(m), n = c->out->vs_uav_compute ? (c->out->fetch_n ? 4+(c->out->fetch_n<=VS_FETCH_INLINE ? 4*c->out->fetch_n : 0) : 2) : c->o->push_size / 4; if (!n) { fail(c, "không có push constant"); return 1; }
+        u32 u = ty(c, U_, 1), a = spv_id(m), s = spv_id(m), n = c->out->vs_uav_compute ? (c->out->fetch_n ? 4u+(c->out->fetch_n<=VS_FETCH_INLINE ? 4u*c->out->fetch_n : 0u) : 2) : c->o->push_size / 4; if (!n) { fail(c, "không có push constant"); return 1; }
         SPV_OP(m, SPV_GLOBALS, SpvOpTypeArray, a, u, spv_u(m, n)); SPV_DECO(m, a, SpvDecorationArrayStride, 4);
         SPV_OP(m, SPV_GLOBALS, SpvOpTypeStruct, s, a); SPV_DECO(m, s, SpvDecorationBlock); SPV_DECO_M(m, s, 0, SpvDecorationOffset, 0); c->pcv = gvar(c, SpvStorageClassPushConstant, s);
     }
@@ -1214,6 +1215,10 @@ static bool setup_res(C *c) {
             if (uav && fmt == SpvImageFormatUnknown) { if (r->r.read) spv_cap(m, SpvCapabilityStorageImageReadWithoutFormat); if (r->r.written) spv_cap(m, SpvCapabilityStorageImageWriteWithoutFormat); }
             r->obj = SPV_TYPE(m, SpvOpTypeImage, ty(c, t, 1), (u32)sh.dim, 0, sh.arr, sh.ms, uav ? 2 : 1, (u32)fmt); r->var = desc_var(c, &r->loc, &r->r, r->obj, SpvStorageClassUniformConstant);
         }
+        if (r->r.cls == RES_VS_BUFFER) {
+            if (r->r.written) SPV_DECO(m, r->var, SpvDecorationNonReadable);
+            else SPV_DECO(m, r->var, SpvDecorationNonWritable);
+        }
         if (r->r.cls == RES_SRV && !sh.nd) SPV_DECO(m, r->var, SpvDecorationNonWritable);
         if (r->r.cls == RES_UAV) { if (!r->r.written) SPV_DECO(m, r->var, SpvDecorationNonWritable); if (!r->r.read) SPV_DECO(m, r->var, SpvDecorationNonReadable); if ((r->glc || c->uav_sync) && r->r.read) SPV_DECO(m, r->var, SpvDecorationCoherent); }
         if (r->loc.array) { // chỉ số động vào mảng descriptor
@@ -1343,7 +1348,7 @@ static void store_outputs(C *c, u32 stream) { // chép thanh ghi ra sang biến 
 }
 // Read aligned R32 vectors. Push constants are word offset, stride,
 // instance divisor (UINT_MAX for per-vertex), and packed count/width.
-static u32 fetch_vertex(C *c,int f) {
+static u32 fetch_vertex(C *c,int f,u32 vertex,u32 instance_id,u32 first_instance) {
     Spv *m=&c->m;
     u32 u=ty(c,U_,1), zero=spv_u(m,0), one=spv_u(m,1), p[4], v[4];
     u32 ptr=spv_ptr(m,SpvStorageClassStorageBuffer,u);
@@ -1358,18 +1363,12 @@ static u32 fetch_vertex(C *c,int f) {
     } else {
         for (int j=0;j<4;j++) p[j]=load(c,u,push_ptr(c,spv_u(m,4+4*f+j)));
     }
-    u32 bases[2];
-    for (int j=0;j<2;j++) {
-        u32 at=SPV_VAL(m,SpvOpAccessChain,ptr,c->res[c->nres-2].var,zero,spv_u(m,8+j));
-        bases[j]=op2(c,SpvOpIAdd,U_,1,load(c,u,push_ptr(c,spv_u(m,2+j))),load(c,u,at));
-    }
-    u32 vertex=op2(c,SpvOpIAdd,U_,1,sysval(c,V_VERTEX),bases[0]);
     u32 pack=op2(c,SpvOpShiftRightLogical,U_,1,p[1],spv_u(m,29));
     p[1]=op2(c,SpvOpBitwiseAnd,U_,1,p[1],spv_u(m,0x1fffffffu));
     u32 fixed=op2(c,SpvOpIEqual,B_,1,p[2],zero);
     u32 step=sel(c,U_,1,fixed,one,p[2]);
-    u32 inst=op2(c,SpvOpUDiv,U_,1,sysval(c,V_INST),step);
-    inst=op2(c,SpvOpIAdd,U_,1,bases[1],sel(c,U_,1,fixed,zero,inst));
+    u32 inst=op2(c,SpvOpUDiv,U_,1,instance_id,step);
+    inst=op2(c,SpvOpIAdd,U_,1,first_instance,sel(c,U_,1,fixed,zero,inst));
     u32 ix=sel(c,U_,1,op2(c,SpvOpIEqual,B_,1,p[2],spv_u(m,~0u)),vertex,inst);
     ix=sel(c,U_,1,op2(c,SpvOpIEqual,B_,1,p[1],zero),zero,ix);
     u32 count=op2(c,SpvOpBitwiseAnd,U_,1,p[3],spv_u(m,0x3fffffffu));
@@ -1398,7 +1397,7 @@ static u32 fetch_vertex(C *c,int f) {
     }
     return sel(c,U_,4,splat(c,valid,B_,4),raw,nul(c,ty(c,U_,4)));
 }
-static void load_inputs(C *c) {
+static void load_inputs(C *c,u32 vertex_id,u32 instance_id) {
     Spv *m = &c->m; int st = c->stage; u32 u4 = ty(c, U_, 4);
     if (c->o->so_compute) {
         u32 id = elem(c, bi_in(c, SpvBuiltInGlobalInvocationId, U_, 3), U_, 3, 0);
@@ -1418,10 +1417,22 @@ static void load_inputs(C *c) {
     if (c->va) for (u32 r = 0; r < 32; r++) if (c->invar[r]) for (u32 k = 0; k < c->nvert; k++)
         store(c, SPV_VAL(m, SpvOpAccessChain, spv_ptr(m, SpvStorageClassPrivate, u4), c->va, spv_u(m, k), spv_u(m, r)), cast(c, load(c, ty(c, F_, 4), SPV_VAL(m, SpvOpAccessChain, spv_ptr(m, SpvStorageClassInput, ty(c, F_, 4)), c->invar[r], spv_u(m, k))), F_, U_, 4));
     if (st != SH_VS && st != SH_PS) return;
+    // All fetches in a replay lane share the index and the indirect bases.
+    // Keep SV_VertexID relative to the draw even for negative BaseVertex.
+    u32 vertex=0,first_instance=0;
+    if (c->out->fetch_n) {
+        u32 u=ty(c,U_,1), ptr=spv_ptr(m,SpvStorageClassStorageBuffer,u), bases[2];
+        for (int j=0;j<2;j++) {
+            u32 at=SPV_VAL(m,SpvOpAccessChain,ptr,c->res[c->nres-2].var,spv_u(m,0),spv_u(m,8+j));
+            bases[j]=op2(c,SpvOpIAdd,U_,1,load(c,u,push_ptr(c,spv_u(m,2+j))),load(c,u,at));
+        }
+        vertex=op2(c,SpvOpIAdd,U_,1,vertex_id,bases[0]);
+        first_instance=bases[1];
+    }
     for (u32 r = 0; r < 32 && !c->bad; r++) if (c->in_mask[r]) {
         u32 v = c->invar[r] ? cast(c, load(c, ty(c, c->intype[r], 4), c->invar[r]), c->intype[r], U_, 4) : nul(c, u4);
         for (int f=0;f<c->out->fetch_n;f++)
-            if (r==c->out->fetch_reg[f]) v=fetch_vertex(c,f);
+            if (r==c->out->fetch_reg[f]) v=fetch_vertex(c,f,vertex,instance_id,first_instance);
         if (st == SH_PS && (c->o->spec[6] >> r & 1)) {
             u32 f4 = ty(c, F_, 4);
             u32 coord = load(c, f4, builtin(c, SpvStorageClassInput, SpvBuiltInFragCoord, f4));
@@ -1440,6 +1451,8 @@ static void load_inputs(C *c) {
                 if (k == 3) x = op2(c, SpvOpFDiv, F_, 1, spv_f(m, 1), x);
                 x = cast(c, x, F_, U_, 1);
             } else if (q == V_POS) { fail(c, "SV_Position ở đầu vào VS"); break; }
+            else if (vertex_id && q==V_VERTEX) x=vertex_id;
+            else if (instance_id && q==V_INST) x=instance_id;
             else x = sysval(c, q);
             v = SPV_VAL(m, SpvOpCompositeInsert, u4, x, v, k);
         }
@@ -1479,22 +1492,51 @@ static void main_ps(C *c) {
     if (c->ps_stencil) { spv_cap(m, SpvCapabilityStencilExportEXT); spv_ext(m, "SPV_EXT_shader_stencil_export"); u32 v = builtin(c, SpvStorageClassOutput, SpvBuiltInFragStencilRefEXT, ty(c, I_, 1)); store(c, v, cast(c, elem(c, vo_load(c, XO_STENCIL), U_, 4, 0), U_, I_, 1)); MODE(SpvExecutionModeStencilRefReplacingEXT); }
     MODE(SpvExecutionModeOriginUpperLeft); if (c->out->early_z) MODE(SpvExecutionModeEarlyFragmentTests);
 }
-// Only uncoupled, unconditional atomics with literal operands or PrimitiveID additions. The raster
-// program must not observe the UAV or branch around the side effect.
+// Keep the original raster descriptors. Only the one independent buffer
+// UAV operation is dispatched separately. A second UAV can introduce
+// aliasing or observe the counter, so never detach it here.
+static const u8 split_kind[] = {3,4,5,0,1,6,7,8,9}; // OP_A_AND .. OP_A_UMIN
+static int split_buffer_slot(const C *c) {
+    if (c->sm51 || c->o->xfb || c->uav_sync) return -1;
+    int raw=-1;
+    for (int j=0;j<c->nres;j++) {
+        const ShRes *r=&c->res[j].r;
+        if (r->cls==RES_CBV || r->cls==RES_SRV || r->cls==RES_SAMPLER) continue;
+        if (raw>=0 || r->cls!=RES_UAV || (r->dim!=DIM_RAW && r->dim!=DIM_STRUCT) ||
+            r->count!=1 || r->counter) return -1;
+        raw=j;
+    }
+    return raw;
+}
+// Match do_atomic()/word_at(). A structured address is (element, byte within
+// element), whereas a raw address is in bytes. Both descriptors expose uint[].
+// Keep offsets relative to the view; gs_sum_prepare adds its alignment bias.
+static bool split_word(const ShRes *res,const Opnd *addr,u32 *word) {
+    if (addr->type!=R_IMM32 || addr->dim || addr->mod ||
+        (addr->comps!=1 && addr->comps!=2)) return false;
+    u64 byte=addr->val[addr->swz[0]];
+    if (res->dim==DIM_STRUCT) {
+        u32 offset=addr->val[addr->swz[1]];
+        if (addr->comps!=2 || offset>=res->size) return false;
+        byte=byte*res->size+offset;
+    }
+    if ((byte&3) || byte>0xffffffffu) return false;
+    *word=(u32)(byte>>2);
+    return true;
+}
+static void split_detach(C *c,int raw,int instruction) {
+    c->ins[instruction].op=OP_NOP;
+    c->ins[instruction].n=0;
+    --c->nres;
+    if (raw<c->nres)
+        memmove(&c->res[raw],&c->res[raw+1],(c->nres-raw)*sizeof *c->res);
+}
+static bool split_math(const C *c,const Ins *i);
 // Reduce one unconditional, unobserved atomic per patch. CP and fork
 // multiplicity come from HS declarations, never from rasterized vertices.
-static bool split_hull(C *c) {
+static bool split_hull(C *c,int uav) {
     Shader *s = c->out;
-    // Keep CBVs consumed by the tessellation phases. Only detach the
-    // single raw UAV whose independent atomic is dispatched separately.
-    int uav=-1;
-    for (int r=0;r<c->nres;r++) {
-        if (c->res[r].r.cls==RES_CBV) continue;
-        if (uav>=0 || c->res[r].r.cls!=RES_UAV || c->res[r].r.dim!=DIM_RAW) return false;
-        uav=r;
-    }
-    if (c->sm51 || c->o->xfb || uav<0 || !s->cp_in || s->cp_in > 32 ||
-        !s->cp_out || s->cp_out > 32) return false;
+    if (!s->cp_in || s->cp_in > 32 || !s->cp_out || s->cp_out > 32) return false;
     int atomic = -1;
     for (int j=0; j<c->nph; ++j) {
         const Phase *p=&c->ph[j];
@@ -1505,16 +1547,18 @@ static bool split_hull(C *c) {
             if (dcl_ops(i->op)>=0) continue;
             if (ended) return false;
             if (i->op==OP_RET) { ended=true; continue; }
-            if (i->op==OP_MOV || i->op==OP_ISHL || i->op==OP_NOP) continue;
-            if ((i->op!=OP_A_IADD && i->op!=OP_A_OR) || atomic>=0 || !repeats || i->n!=3)
-                return false;
+            if (split_math(c,i)) continue;
+            if (i->op<OP_A_AND || i->op>OP_A_UMIN || i->op==OP_A_CMP ||
+                atomic>=0 || !repeats || i->n!=3) return false;
             const Opnd *a=&c->op[i->first];
             if (a[0].type!=R_UAV || a[0].dim!=1 || a[0].ix[0].rel>=0 ||
-                a[1].type!=R_IMM32 || a[1].mod || a[2].mod) return false;
+                a[0].ix[0].imm!=c->res[uav].r.reg || a[2].mod ||
+                !split_word(&c->res[uav].r,a+1,&s->gs_sum_word)) return false;
             u32 value;
             if (a[2].type==R_IMM32) {
                 value=a[2].val[a[2].swz[0]];
                 if (i->op==OP_A_IADD) value*=repeats;
+                if (i->op==OP_A_XOR && !(repeats&1)) value=0;
             } else {
                 if (!cp || i->op!=OP_A_OR || a[2].type!=R_TEMP ||
                     k==p->from || a[2].dim!=1 || a[2].ix[0].rel>=0) return false;
@@ -1528,17 +1572,13 @@ static bool split_hull(C *c) {
                 for (u32 id=0;id<repeats;id++) value|=b[1].val[b[1].swz[0]]<<id;
             }
             s->gs_sum_value=value;
-            s->gs_sum_kind=i->op==OP_A_IADD?1:4;
+            s->gs_sum_kind=split_kind[i->op-OP_A_AND];
             s->gs_sum_slot=c->res[uav].r.reg;
-            s->gs_sum_word=a[1].val[a[1].swz[0]]>>2;
             atomic=k;
         }
     }
     if (atomic<0) return false;
-    c->ins[atomic].op=OP_NOP;
-    c->ins[atomic].n=0;
-    --c->nres;
-    if (uav<c->nres) memmove(&c->res[uav],&c->res[uav+1],(c->nres-uav)*sizeof *c->res);
+    split_detach(c,uav,atomic);
     return true;
 }
 // Prove the three outer factors of a triangular patch only for straight-line
@@ -1546,7 +1586,9 @@ static bool split_hull(C *c) {
 // Recognize outer factors loaded from components of cb[PrimitiveID]. Track
 // individual temp lanes because DXBC packs the fork and patch indices.
 static u8 dynamic_hull_activity(C *c) {
-    if (c->sm51 || c->out->domain!=2) return 0;
+    bool quad=c->out->domain==3;
+    if (c->sm51 || (!quad && c->out->domain!=2)) return 0;
+    int base=quad?V_QU0:V_TU, edges=quad?4:3;
     int slot=-1;
     unsigned seen=0, lanes=0, map=0, inner=0;
     for (int j=0;j<c->nph;j++) {
@@ -1585,27 +1627,31 @@ static u8 dynamic_hull_activity(C *c) {
             u32 count=rel[1]>=0?p->inst:1;
             if (!count || count>32-reg) return 0;
             for (u32 t=reg;t<reg+count;t++) {
-                int q=c->psiv[t][0];
-                if (q==V_TI) { inner++; map|=a[1].swz[0]<<6; continue; }
-                if (q<V_TU || q>V_TW || (seen&(1u<<(q-V_TU)))) return 0;
-                seen|=1u<<(q-V_TU);
-                lanes|=1u<<a[1].swz[0];
-                map|=a[1].swz[0]<<(2*(q-V_TU));
+                int q=c->psiv[t][0]-base;
+                if (q<0 || q>=edges+(quad?2:1) || (seen&(1u<<q))) return 0;
+                seen|=1u<<q;
+                if (q<edges) lanes|=1u<<a[1].swz[0];
+                else inner++;
+                map|=a[1].swz[0]<<(2*q);
             }
         }
     }
-    if (seen!=7 || slot<0 || !lanes) return 0;
-    if (inner==1 && c->out->partition==1 && (c->out->out_prim==3 || c->out->out_prim==4)) {
-        c->out->tess_triangles=0xffff;
-        c->out->tess_factor_map=(u8)map;
+    unsigned outer=(1u<<edges)-1;
+    if ((seen&outer)!=outer || slot<0 || !lanes) return 0;
+    if (inner==(quad?2u:1u) && c->out->partition==1 && (c->out->out_prim==3 || c->out->out_prim==4)
+        && (!c->maxtess || c->maxtess==0x42800000)) {
+        c->out->tess_triangles=c->out->tess_vertices=0xffff;
+        c->out->tess_factor_map=(u16)(map|(quad?4096u:0u));
     }
     c->out->tess_lanes=(u8)lanes;
     return (u8)(3+slot);
 }
 static u8 hull_activity(C *c) {
     bool exact=c->out->partition==1 && (c->out->out_prim==3 || c->out->out_prim==4);
-    u32 boundary=0, inner=0;
-    if (c->out->domain!=2) return 0;
+    u32 boundary=0, inner=0, inner_v=0;
+    bool quad=c->out->domain==3;
+    if (!quad && c->out->domain!=2) return 0;
+    int base=quad?V_QU0:V_TU, edges=quad?4:3;
     u32 seen=0, positive=0;
     for (int j=0;j<c->nph;++j) {
         const Phase *p=&c->ph[j];
@@ -1624,7 +1670,7 @@ static u8 hull_activity(C *c) {
                 fork_reg=(int)a[0].ix[0].imm;
                 continue;
             }
-            if (a[0].type!=R_OUTPUT || a[1].type!=R_IMM32) return 0;
+            if (a[0].type!=R_OUTPUT || (a[1].type!=R_IMM32 && a[1].type!=R_ICB)) return 0;
             u32 n=1, start=a[0].ix[0].imm;
             if (a[0].ix[0].rel>=0) {
                 const Opnd *r=&c->op[a[0].ix[0].rel];
@@ -1633,64 +1679,161 @@ static u8 hull_activity(C *c) {
                 n=p->inst;
             }
             if (!n || n>32-start) return 0;
+            // FXC packs nonuniform constant factors in an immediate buffer
+            // indexed by the same fork lane as the patch output array.
+            bool icb=a[1].type==R_ICB;
+            if (icb) {
+                if (a[1].dim!=1 || a[1].ix[0].imm>=c->nicb) return 0;
+                if (a[1].ix[0].rel>=0) {
+                    const Opnd *r=&c->op[a[1].ix[0].rel];
+                    if (a[0].ix[0].rel<0 || r->type!=R_TEMP || r->dim!=1 ||
+                        r->ix[0].rel>=0 || r->ix[0].imm!=(u32)fork_reg || r->swz[0] || r->mod ||
+                        n>c->nicb-a[1].ix[0].imm) return 0;
+                }
+            }
             for (u32 t=start;t<start+n;t++) {
-                int q=c->psiv[t][0];
+                int q=c->psiv[t][0]-base;
+                if (q<0 || q>=edges+(quad?2:1) || (seen&(1u<<q))) return 0;
+                seen|=1u<<q;
                 u32 v=a[1].val[a[1].swz[0]], segments=0;
-                if (v>=0x3f800000 && v<=0x42800000) {
-                    float factor;
-                    memcpy(&factor,&v,sizeof factor);
-                    segments=(u32)factor;
-                    if ((float)segments<factor) ++segments;
-                } else exact=false;
-                if (q==V_TI) { if (inner) exact=false; inner=segments; continue; }
-                if (q<V_TU || q>V_TW) return 0;
+                if (icb) {
+                    u32 idx=a[1].ix[0].imm+(a[1].ix[0].rel<0?0:t-start);
+                    v=c->icb[4*idx+a[1].swz[0]];
+                }
+                if (v>0 && v<=0x7f800000) {
+                    if (c->maxtess && v>c->maxtess) v=c->maxtess;
+                    if (v>=0x42800000) segments=64;
+                    else if (v<=0x3f800000) segments=1;
+                    else {
+                        float factor;
+                        memcpy(&factor,&v,sizeof factor);
+                        segments=(u32)factor;
+                        if ((float)segments<factor) ++segments;
+                    }
+                } else if (q<edges) continue; // zero, negative or NaN culls the patch
+                else segments=1;
+                if (q==edges) { inner=segments; continue; }
+                if (q==edges+1) { inner_v=segments; continue; }
                 boundary+=segments;
-                u32 bit=1u<<(q-V_TU);
-                if (seen&bit) return 0;
-                seen|=bit;
-                if (v>=0x3f800000 && v<=0x42800000) positive|=bit;
-                else if (v!=0) return 0;
+                positive|=1u<<q;
             }
         }
     }
-    if (exact && inner && seen==7) {
-        // Integer triangle rings. Keep in sync with DYNAMIC_PATCH.
-        if (boundary>3 && inner==1) inner=2;
-        u32 h=inner>>1, interior=(inner&1)?3*h*h:1+3*h*(h-1);
+    u32 outer=(1u<<edges)-1;
+    if ((seen&outer)!=outer) return 0;
+    if (positive!=outer) return 1;
+    if (exact && inner && (!quad || inner_v)) {
+        // Keep in sync with DYNAMIC_PATCH. Nontrivial patches need a
+        // first interior ring even when the supplied inner factor is one.
+        u32 interior;
+        if (quad) {
+            if (boundary>4 || inner>1 || inner_v>1) {
+                if (inner==1) inner=2;
+                if (inner_v==1) inner_v=2;
+            }
+            interior=(inner-1)*(inner_v-1);
+        } else {
+            if (boundary>3 && inner==1) inner=2;
+            u32 h=inner>>1;
+            interior=(inner&1)?3*h*h:1+3*h*(h-1);
+        }
+        c->out->tess_vertices=(u16)(boundary+interior);
         c->out->tess_triangles=(u16)(boundary+2*interior-2);
     }
-    return seen==7 ? (positive==7 ? 2 : 1) : 0;
+    return 2;
 }
-static bool split_basic(C *c) {
+// A compiler may schedule independent raster math before a constant atomic.
+// Keep that math in place. Never step across a branch, return or memory access.
+static bool split_math(const C *c,const Ins *i) {
+    switch(i->op) {
+    case OP_NOP: return true;
+    case OP_MOV: case OP_MOVC: case OP_MUL: case OP_ADD: case OP_MAD:
+    case OP_IADD: case OP_IMAD: case OP_ISHL: case OP_ISHR: case OP_USHR:
+    case OP_DP2: case OP_DP3: case OP_DP4: case OP_MIN: case OP_MAX:
+    case OP_AND: case OP_OR: case OP_XOR: case OP_ITOF: case OP_UTOF:
+        for (int j=0;j<i->n;j++) if (c->op[i->first+j].type==R_UAV) return false;
+        return true;
+    default: return false;
+    }
+}
+// Adjacent reductions on the same word form a single associative reduction.
+// Do this before scaling by GS instances or HS lanes. Never move a result
+// across control flow, phase boundaries, observations or a different address.
+static void fold_split_atomics(C *c,int raw) {
+    const ShRes *res=&c->res[raw].r;
+    Ins *head=NULL;
+    u32 word=0;
+    for (int k=0;k<c->nins;k++) {
+        Ins *i=c->ins+k;
+        if (split_math(c,i)) continue;
+        if (i->op<OP_A_AND || i->op>OP_A_UMIN || i->op==OP_A_CMP || i->n!=3) {
+            head=NULL;
+            continue;
+        }
+        Opnd *a=&c->op[i->first];
+        u32 at;
+        if (a[0].type!=R_UAV || a[0].dim!=1 || a[0].ix[0].rel>=0 ||
+            a[0].ix[0].imm!=res->reg || a[2].type!=R_IMM32 || a[2].mod ||
+            !split_word(res,a+1,&at)) {
+            head=NULL;
+            continue;
+        }
+        if (!head || head->op!=i->op || word!=at) {
+            head=i;
+            word=at;
+            continue;
+        }
+        Opnd *dst=c->op+head->first+2;
+        u32 *x=&dst->val[dst->swz[0]], y=a[2].val[a[2].swz[0]];
+        switch (i->op) {
+        case OP_A_AND: *x&=y; break;
+        case OP_A_OR: *x|=y; break;
+        case OP_A_XOR: *x^=y; break;
+        case OP_A_IADD: *x+=y; break;
+        case OP_A_IMAX: if ((*x^0x80000000u)<(y^0x80000000u)) *x=y; break;
+        case OP_A_IMIN: if ((*x^0x80000000u)>(y^0x80000000u)) *x=y; break;
+        case OP_A_UMAX: if (*x<y) *x=y; break;
+        case OP_A_UMIN: if (*x>y) *x=y; break;
+        default: continue;
+        }
+        i->op=OP_NOP;
+        i->n=0;
+    }
+}
+static bool split_basic(C *c,int raw) {
+    u32 slot=c->res[raw].r.reg;
     if (c->stage==SH_DS) {
-        if (c->out->domain!=2 || c->sm51 || c->nres!=1 ||
-            c->res[0].r.cls!=RES_UAV || c->res[0].r.dim!=DIM_RAW) return false;
-        // OR is idempotent. No assumption about the number of generated vertices.
+        if (c->out->domain!=2 && c->out->domain!=3) return false;
+        // AND, OR and min/max are idempotent. Only add needs a vertex count.
         for (int k=0;k<c->nins;k++) {
             Ins *i=&c->ins[k];
-            if (dcl_ops(i->op)>=0) continue;
-            if (i->op!=OP_A_OR || i->n!=3) return false;
+            if (dcl_ops(i->op)>=0 || split_math(c,i)) continue;
+            if (i->op<OP_A_AND || i->op>OP_A_UMIN || i->op==OP_A_XOR ||
+                i->op==OP_A_CMP || i->n!=3) return false;
             const Opnd *a=&c->op[i->first];
             if (a[0].type!=R_UAV || a[0].dim!=1 || a[0].ix[0].rel>=0 ||
-                a[1].type!=R_IMM32 || a[2].type!=R_IMM32 || a[1].mod || a[2].mod) return false;
+                a[2].type!=R_IMM32 || a[2].mod || a[0].ix[0].imm!=slot ||
+                !split_word(&c->res[raw].r,a+1,&c->out->gs_sum_word)) return false;
             for (int t=k+1;t<c->nins;t++) {
                 Ins *next=&c->ins[t];
+                if (next->op==OP_SYNC || next->op==OP_CALL || next->op==OP_CALLC ||
+                    next->op==OP_FCALL || next->op==OP_LABEL || next->op==OP_ABORT) return false;
                 for (int b=0;b<next->n;b++)
                     if (c->op[next->first+b].type==R_UAV) return false;
             }
-            c->out->gs_sum_kind=4;
-            c->out->gs_sum_word=a[1].val[a[1].swz[0]]>>2;
-            c->out->gs_sum_slot=c->res[0].r.reg;
+            c->out->gs_sum_kind=split_kind[i->op-OP_A_AND];
+            c->out->gs_sum_slot=slot;
             c->out->gs_sum_value=a[2].val[a[2].swz[0]];
-            i->op=OP_NOP; i->n=0; c->nres=0;
+            split_detach(c,raw,k);
             return true;
         }
         return false;
     }
-    if (c->stage==SH_HS) return split_hull(c);
-    if (c->stage != SH_GS || c->gs_inst > 1 || c->o->xfb || c->sm51 ||
-        c->out->gs_in < 1 || c->out->gs_in > 3 || c->nph != 1 ||
-        c->nres != 1 || c->res[0].r.cls != RES_UAV || c->res[0].r.dim != DIM_RAW)
+    if (c->stage==SH_HS) return split_hull(c,raw);
+    u32 copies=c->gs_inst ? c->gs_inst : 1;
+    u32 input=c->out->gs_in;
+    if (c->stage != SH_GS || copies > 32 ||
+        !((input>=1 && input<=3) || input==6 || input==7) || c->nph != 1)
         return false;
     int atomic = -1;
     bool returned = false;
@@ -1698,23 +1841,37 @@ static bool split_basic(C *c) {
         Ins *i = &c->ins[k];
         if (dcl_ops(i->op) >= 0) continue;
         if (returned) return false;
+        // Sau phép ghi vô điều kiện, raster có thể chọn đỉnh theo từng lượt GS.
+        // Không tách nếu còn truy cập UAV, đồng bộ, hoặc có thể gọi lại hàm.
+        if (atomic >= 0 && i->op != OP_RET) {
+            if (i->op==OP_SYNC || i->op==OP_CALL || i->op==OP_CALLC ||
+                i->op==OP_FCALL || i->op==OP_LABEL || i->op==OP_ABORT) return false;
+            for (int j=0;j<i->n;j++) if (c->op[i->first+j].type==R_UAV) return false;
+            continue;
+        }
+        if (split_math(c,i)) continue;
         switch (i->op) {
-        case OP_MOV: case OP_EMIT: case OP_CUT: case OP_EMITTHENCUT:
-        case OP_EMIT_S: case OP_CUT_S: case OP_EMITTHENCUT_S: case OP_NOP: break;
+        case OP_EMIT: case OP_CUT: case OP_EMITTHENCUT:
+        case OP_EMIT_S: case OP_CUT_S: case OP_EMITTHENCUT_S: break;
         case OP_RET: returned = true; break;
         case OP_A_OR: case OP_A_AND: case OP_A_XOR: case OP_A_IADD:
         case OP_A_IMAX: case OP_A_IMIN: case OP_A_UMAX: case OP_A_UMIN: {
             const Opnd *a = &c->op[i->first];
-            if (atomic >= 0 || i->n != 3 || a[0].type != R_UAV ||
+            if (i->n != 3 || a[0].type != R_UAV ||
                 a[0].dim != 1 || a[0].ix[0].rel >= 0 ||
-                a[1].type != R_IMM32 || a[1].mod || a[2].mod ||
-                (a[2].type != R_IMM32 && !(i->op == OP_A_IADD && a[2].type == R_PRIMID))) return false;
-            // Kind values match d3d_gs_sum.comp. Only ADD permits PrimitiveID.
-            static const u8 kind[] = {3,4,5,0,1,6,7,8,9};
-            c->out->gs_sum_kind = a[2].type == R_PRIMID ? 2 : kind[i->op-OP_A_AND];
-            c->out->gs_sum_slot = c->res[0].r.reg;
-            c->out->gs_sum_word = a[1].val[a[1].swz[0]] >> 2;
-            c->out->gs_sum_value = a[2].type == R_IMM32 ? a[2].val[a[2].swz[0]] : 0;
+                a[2].mod || a[0].ix[0].imm != slot ||
+                !split_word(&c->res[raw].r,a+1,&c->out->gs_sum_word) ||
+                (a[2].type != R_IMM32 && !(i->op==OP_A_IADD &&
+                    (a[2].type==R_PRIMID || a[2].type==R_GSINST)))) return false;
+            // Gộp các lượt GS cùng primitive. AND, OR và min/max lặp không đổi.
+            u32 value=a[2].val[a[2].swz[0]];
+            if (a[2].type==R_PRIMID) value=copies;
+            else if (a[2].type==R_GSINST) value=copies*(copies-1)/2;
+            else if (i->op==OP_A_IADD) value*=copies;
+            else if (i->op==OP_A_XOR && !(copies&1)) value=0;
+            c->out->gs_sum_kind = a[2].type == R_PRIMID ? 2 : split_kind[i->op-OP_A_AND];
+            c->out->gs_sum_slot = slot;
+            c->out->gs_sum_value = value;
             atomic = k;
             break;
         }
@@ -1722,9 +1879,7 @@ static bool split_basic(C *c) {
         }
     }
     if (atomic < 0 || !returned) return false;
-    c->ins[atomic].op = OP_NOP;
-    c->ins[atomic].n = 0;
-    c->nres = 0;
+    split_detach(c,raw,atomic);
     return true;
 }
 // Recognize only a closed, unconditional dataflow: old=add(counter,step);
@@ -1736,17 +1891,14 @@ static bool ticket_temp(const Opnd *a, u32 reg, bool dest) {
 static bool split_geometry(C *c) {
     if (c->stage!=SH_HS && c->stage!=SH_DS && c->stage!=SH_GS) return false;
     int k=0;
-    while (k<c->nins && dcl_ops(c->ins[k].op)>=0) ++k;
-    if (k==c->nins || c->ins[k].op!=OP_I_IADD) return split_basic(c);
-    // Hull patch constants may read CBVs independently of the control point ticket.
-    int raw=-1;
-    for(int j=0;j<c->nres;j++){
-        const ShRes *res=&c->res[j].r;
-        if(c->stage==SH_HS && res->cls==RES_CBV) continue;
-        if(raw>=0 || res->cls!=RES_UAV || res->dim!=DIM_RAW) return false;
-        raw=j;
+    while (k<c->nins && (dcl_ops(c->ins[k].op)>=0 || split_math(c,c->ins+k))) ++k;
+    int raw=split_buffer_slot(c);
+    if (raw<0) return false;
+    if (k==c->nins || c->ins[k].op!=OP_I_IADD) {
+        fold_split_atomics(c,raw);
+        return split_basic(c,raw);
     }
-    if (c->sm51 || raw<0 || k+3>=c->nins) return false;
+    if (k+3>=c->nins) return false;
     Ins *i=c->ins+k;
     int shift=i[1].op==OP_IADD ? 2 : 1, len=shift+2;
     if (k+len>=c->nins || i[0].n!=4 || i[1].n!=3 ||
@@ -1771,22 +1923,34 @@ static bool split_geometry(C *c) {
         const Opnd *u=j?e:a+1;
         if(u->type!=R_UAV || u->dim!=1 || u->ix[0].rel>=0 || u->ix[0].imm!=c->res[raw].r.reg) return false;
     }
-    u32 src=a[2].val[a[2].swz[0]], dst=e[1].val[e[1].swz[0]];
-    if (src==dst || ((src|dst)&3)) return false;
-    // Reject indirect uses and any use before a proven overwrite.
+    u32 src,dst;
+    if (!split_word(&c->res[raw].r,a+2,&src) ||
+        !split_word(&c->res[raw].r,e+1,&dst) || src==dst) return false;
+    // A return or overwrite inside a branch cannot kill the value for all
+    // invocations. Keep tracking through the merge and reject indirect uses.
+    int nesting=0;
     for(int t=k+len;t<c->nins;t++){
         const Ins *q=c->ins+t;
-        if(q->op==OP_RET) break;
+        if(q->op==OP_RET && !nesting) break;
+        switch (q->op) {
+        case OP_IF: case OP_SWITCH: case OP_LOOP: ++nesting; break;
+        case OP_ENDIF: case OP_ENDSWITCH: case OP_ENDLOOP:
+            if (!nesting) return false;
+            --nesting; break;
+        default: break;
+        }
         const Opnd *v=c->op+q->first;
-        bool kill=(q->op==OP_MOV || q->op==OP_MUL) && q->n && v->type==R_TEMP &&
+        bool kill=(q->op==OP_MOV || q->op==OP_MUL ||
+                  (c->stage==SH_DS && (q->op==OP_ADD || q->op==OP_MAD))) &&
+                  q->n && v->type==R_TEMP &&
                   v->ix[0].imm==r && (v->mask&1);
         for(int j=0;j<q->n;j++){
             for(int h=0;h<v[j].dim;h++) if(v[j].ix[h].rel>=0) return false;
             if(v[j].type==R_TEMP && v[j].ix[0].imm==r && (j || !kill)) return false;
         }
-        if(kill) break;
+        if(kill && !nesting) break;
     }
-    // Reuse stage validation and removal of the sole raw UAV.
+    // Reuse stage validation and removal of the sole buffer UAV.
     i->op=c->stage==SH_DS ? OP_A_OR : OP_A_IADD;
     // Normalize the synthetic add to count invocations, not bytes/step.
     // Its immediate belongs exclusively to this instruction, erased below.
@@ -1794,11 +1958,12 @@ static bool split_geometry(C *c) {
     c->op[i->first+3].val[a[3].swz[0]]=1;
     ++i->first; --i->n;
     for(int j=1;j<len;j++){i[j].op=OP_NOP;i[j].n=0;}
-    if(!split_basic(c)) return false;
+    if(!split_basic(c,raw)) return false;
     Shader *s=c->out;
     s->gs_sum_kind=10;
-    if(c->stage==SH_DS) s->gs_sum_value=3;
-    s->ticket_word=dst/4;
+    // The draw planner selects DS point/triangle multiplicity from the bound HS and GS.
+    if(c->stage==SH_DS) s->gs_sum_value=1;
+    s->ticket_word=dst;
     s->ticket_bias=bias;
     s->ticket_step=step;
     return true;
@@ -1823,29 +1988,32 @@ static bool build(C *c) {
         if (s->local[0] || !!s->out_n != !!c->nod)
             return fail(c, "VS UAV replay invalid output declarations");
         if (s->out_n) {
-            // DXBC may pack multiple float semantics into different lanes of one
-            // register. Match masks by register, never by signature entry order.
-            u8 declared[8] = {0}, signature[8] = {0};
-            for (int k = 0; k < c->nod; ++k) {
-                const OutDecl *d = &c->od[k];
-                if (d->reg >= 8 || d->stream || !d->mask || (declared[d->reg] & d->mask) ||
-                    (d->reg ? d->siv != 0 : d->siv != V_POS || d->mask != 15))
-                    return fail(c, "VS UAV replay invalid register declaration");
-                declared[d->reg] |= d->mask;
+            // Kiểm tra từng kênh, vị trí có thể ở bất kỳ thanh ghi nào.
+            u8 declared[32]={0}, signature[32]={0}, system[32][4]={0};
+            unsigned positions=0, distances=0;
+            for (int k=0;k<c->nod;k++) {
+                const OutDecl *d=&c->od[k];
+                if (d->reg>=32 || d->stream || !d->mask || (declared[d->reg]&d->mask) ||
+                    d->siv>V_CULL || (d->siv==V_POS && d->mask!=15))
+                    return fail(c,"VS UAV replay invalid register declaration");
+                if (d->siv==V_POS) positions++;
+                if (d->siv==V_CLIP || d->siv==V_CULL) distances+=bits4(d->mask);
+                for (int j=0;j<4;j++) if (d->mask&(1u<<j)) system[d->reg][j]=d->siv;
+                declared[d->reg]|=d->mask;
             }
-            for (int k = 0; k < s->out_n; ++k) {
-                const ShElem *e = &s->out[k];
-                if (e->reg >= 8 || e->stream || e->type != 3 || !e->mask ||
-                    (signature[e->reg] & e->mask) ||
-                    (e->reg ? e->sysval || (c->o->spec[6] & 2) : e->mask != 15))
-                    return fail(c, "VS UAV replay invalid packed float signature");
-                signature[e->reg] |= e->mask;
+            for (int k=0;k<s->out_n;k++) {
+                const ShElem *e=&s->out[k];
+                if (e->reg>=32 || e->stream || !e->mask || (signature[e->reg]&e->mask) ||
+                    e->type<1 || e->type>3 || (e->sysval && e->type!=3))
+                    return fail(c,"VS UAV replay invalid signature");
+                for (int j=0;j<4;j++) if ((e->mask&(1u<<j)) && system[e->reg][j]!=e->sysval)
+                    return fail(c,"VS UAV replay system semantic mismatch");
+                signature[e->reg]|=e->mask;
             }
-            if (declared[0] != 15 || memcmp(declared, signature, sizeof declared))
-                return fail(c, "VS UAV replay output masks differ");
-            while (s->replay_regs < 8 && declared[s->replay_regs]) ++s->replay_regs;
-            for (int k = s->replay_regs; k < 8; ++k) if (declared[k])
-                return fail(c, "VS UAV replay requires consecutive registers");
+            if (positions!=1 || distances>8 || memcmp(declared,signature,sizeof declared) || c->o->spec[6])
+                return fail(c,"VS UAV replay invalid raster interface");
+            s->replay_regs=0;
+            for (int r=0;r<32;r++) if (declared[r]) ++s->replay_regs;
         }
         for (int r=0;r<32;r++) {
             u32 mask=0;
@@ -1863,51 +2031,18 @@ static bool build(C *c) {
             s->fetch_reg[f]=(u8)r;
             s->fetch_type[f]=e->type;
         }
-        // Pick an unused SRV register; never shadow an application binding.
-        bool used[128] = { false };
-        for (int k = 0; k < c->nres; k++) {
-            const ShRes *r = &c->res[k].r;
-            if (r->cls != RES_SRV) continue;
-            if (r->reg >= 128 || !r->count || r->count > 128 - r->reg) return fail(c, "VS invalid SRV range");
-            for (u32 j = 0; j < r->count; j++) used[r->reg + j] = true;
-        }
-        int slot = 127;
-        while (slot >= 0 && used[slot]) slot--;
-        int args = slot - 1;
-        while (args >= 0 && used[args]) args--;
-        if (args < 0) return fail(c, "VS index/argument SRVs unavailable");
-        int scratch = 63;
-        if (s->out_n) {
-            for (; scratch >= 0; --scratch) {
-                bool taken = false;
-                for (int k = 0; k < c->nres; ++k) {
-                    ShRes *r = &c->res[k].r;
-                    if (r->cls == RES_UAV && r->reg <= (u32)scratch &&
-                        (u32)scratch - r->reg < (r->count ? r->count : 1)) taken = true;
-                }
-                if (!taken) break;
-            }
-            if (scratch < 0) return fail(c, "VS replay UAV unavailable");
-        }
+        // Explicit internal descriptors keep the whole D3D register file available.
+        // Preserve the suffix order consumed by the generated loads and stores.
         Res *p = realloc(c->res, (c->nres + (s->fetch_n>VS_FETCH_INLINE) + s->fetch_n + 2 + !!s->out_n) * sizeof *p);
         if (!p) return fail(c, "VS index resource allocation failed");
         c->res = p;
-        int free_slot=args;
-        if (s->fetch_n>VS_FETCH_INLINE) {
-            do { --free_slot; } while (free_slot>=0 && used[free_slot]);
-            if (free_slot<0) return fail(c,"VS fetch metadata SRV unavailable");
-            s->fetch_meta_slot=(u8)free_slot;
-            p[c->nres++]=(Res){.id=~(3u+VS_FETCH_MAX),.r={.cls=RES_SRV,.reg=(u32)free_slot,.dim=DIM_RAW,.count=1,.read=1}};
-        }
-        for (int f=0;f<s->fetch_n;f++) {
-            do { --free_slot; } while (free_slot>=0 && used[free_slot]);
-            if (free_slot<0) return fail(c,"VS fetch SRV unavailable");
-            s->fetch_slot[f]=(u8)free_slot;
-            p[c->nres++]=(Res){.id=~(3u+f),.r={.cls=RES_SRV,.reg=(u32)free_slot,.dim=DIM_RAW,.count=1,.read=1}};
-        }
-        if (s->out_n) p[c->nres++] = (Res){ .id = ~2u, .r = { .cls = RES_UAV, .reg = (u32)scratch, .dim = DIM_RAW, .count = 1, .written = 1 } };
-        p[c->nres++] = (Res){ .id = ~1u, .r = { .cls = RES_SRV, .reg = (u32)args, .dim = DIM_RAW, .count = 1, .read = 1 } };
-        p[c->nres++] = (Res){ .id = ~0u, .r = { .cls = RES_SRV, .reg = (u32)slot, .dim = DIM_RAW, .count = 1, .read = 1 } };
+        if (s->fetch_n>VS_FETCH_INLINE)
+            p[c->nres++]=(Res){.id=~(3u+VS_FETCH_MAX),.r={.cls=RES_VS_BUFFER,.reg=VS_BUF_META,.dim=DIM_RAW,.count=1,.read=1}};
+        for (int f=0;f<s->fetch_n;f++)
+            p[c->nres++]=(Res){.id=~(3u+f),.r={.cls=RES_VS_BUFFER,.reg=VS_BUF_FETCH+f,.dim=DIM_RAW,.count=1,.read=1}};
+        if (s->out_n) p[c->nres++] = (Res){ .id = ~2u, .r = { .cls = RES_VS_BUFFER, .reg = VS_BUF_OUT, .dim = DIM_RAW, .count = 1, .written = 1 } };
+        p[c->nres++] = (Res){ .id = ~1u, .r = { .cls = RES_VS_BUFFER, .reg = VS_BUF_ARGS, .dim = DIM_RAW, .count = 1, .read = 1 } };
+        p[c->nres++] = (Res){ .id = ~0u, .r = { .cls = RES_VS_BUFFER, .reg = VS_BUF_IB, .dim = DIM_RAW, .count = 1, .read = 1 } };
         c->stage = SH_CS;
         if (!setup_res(c)) return false;
         c->stage = st;
@@ -1929,7 +2064,7 @@ static bool build(C *c) {
     for (int k = 0; k < 256 && !c->bad; k++) if (c->label[k] && !c->ldef[k]) fail(c, "gọi hàm l%d không có", k);
     if (c->bad) return false;
     fn_begin(c, c->main_fn);
-    u32 vertices=0, vertex_id=0, instance_id=0;
+    u32 vertices=0, vertex_id=0, instance_id=0, input_id=0;
     if (s->vs_uav_compute) {
         // Suppress padded invocations before fetching inputs or writing UAVs.
         // Direct draws supply metadata via pc[1]; indirect draws use the SRV.
@@ -1950,20 +2085,54 @@ static bool build(C *c) {
         u32 end_y=op2(c,SpvOpUGreaterThanEqual,B_,1,instance_id,instances);
         u32 quit=spv_id(m), valid=split(c,op2(c,SpvOpLogicalOr,B_,1,end_x,end_y),quit);
         label(c,quit); fn_ret(c); label(c,valid);
+        bool need_index=!!s->fetch_n;
+        for (int r=0;!need_index && r<32;r++)
+            for (int j=0;j<4;j++)
+                if (c->in_siv[r][j]==V_VERTEX) need_index=true;
+        if (need_index) input_id=vs_compute_vertex(c,vertex_id);
+        if (s->out_n) {
+            // Keep the expanded position rows and a single uint32 index stream
+            // in one allocation. A cut must not run application code (UAVs).
+            u32 bit=op2(c,SpvOpBitwiseAnd,U_,1,pc,spv_u(m,1));
+            u32 strip=spv_id(m), resume=split(c,op2(c,SpvOpINotEqual,B_,1,bit,zero),strip);
+            label(c,strip);
+            u32 width=op2(c,SpvOpBitwiseAnd,U_,1,pc,spv_u(m,6));
+            u32 narrow=op2(c,SpvOpIEqual,B_,1,width,spv_u(m,2));
+            u32 marker=sel(c,U_,1,narrow,spv_u(m,65535),spv_u(m,~0u));
+            u32 cut=op2(c,SpvOpIEqual,B_,1,input_id?input_id:vs_compute_vertex(c,vertex_id),marker);
+            // All instances use identical indices. Only row 0 may write them.
+            u32 write=spv_id(m), done=split(c,op2(c,SpvOpIEqual,B_,1,instance_id,zero),write);
+            label(c,write);
+            u32 rows=op2(c,SpvOpIMul,U_,1,vertices,instances);
+            u32 words=op2(c,SpvOpIMul,U_,1,rows,spv_u(m,4*s->replay_regs));
+            // For indirect draws the host reserves the maximum position area.
+            u32 start=sel(c,U_,1,op2(c,SpvOpIEqual,B_,1,count,zero),words,spv_u(m,1u<<22));
+            u32 ix=op2(c,SpvOpIAdd,U_,1,start,vertex_id);
+            u32 where=SPV_VAL(m,SpvOpAccessChain,ptr,c->res[c->nres-3].var,zero,ix);
+            store(c,where,sel(c,U_,1,cut,spv_u(m,~0u),vertex_id));
+            SPV_OP(m,SPV_CODE,SpvOpBranch,done);
+            label(c,done);
+            u32 stop=spv_id(m), keep=split(c,cut,stop);
+            label(c,stop); fn_ret(c); label(c,keep);
+            SPV_OP(m,SPV_CODE,SpvOpBranch,resume);
+            label(c,resume);
+        }
     }
-    load_inputs(c);
+    load_inputs(c,input_id,instance_id);
     if (st == SH_HS) main_hs(c); else call(c, c->ph[0].fn);
     if (s->vs_uav_compute && s->out_n) {
         u32 row = op2(c, SpvOpIMul, U_, 1, instance_id, vertices);
         u32 ix = op2(c, SpvOpIAdd, U_, 1, row, vertex_id);
         u32 base = op2(c, SpvOpIMul, U_, 1, ix, spv_u(m, 4 * s->replay_regs));
         u32 ptr = spv_ptr(m, SpvStorageClassStorageBuffer, ty(c, U_, 1));
-        for (int k = 0; k < s->replay_regs; ++k) {
-            u32 value = vo_load(c, k);
+        u32 k=0;
+        for (u32 reg=0;reg<32;reg++) if (c->out_mask[0][reg]) {
+            u32 value = vo_load(c, reg);
             for (u32 j = 0; j < 4; ++j) {
                 u32 at = SPV_VAL(m, SpvOpAccessChain, ptr, c->res[c->nres - 3].var, spv_u(m, 0), uadd(c, base, k*4+j));
                 store(c, at, elem(c, value, U_, 4, j));
             }
+            ++k;
         }
     }
     if (s->vs_uav_compute) st = SH_CS;

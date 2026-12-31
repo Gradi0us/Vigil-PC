@@ -136,8 +136,10 @@ def presented(path):
     buckets = [0] * duration
     for frame in frames:
         buckets[(frame-a)//1_000_000_000] += 1
+    # Nearest-rank percentiles are one-based, including exact multiples of 20 gaps.
+    rank = math.ceil(.95 * len(gaps))
     return dict(start_ns=a, count=len(frames), fps=len(frames)/duration, per_second=buckets,
-                p95_ms=round(gaps[int(.95*len(gaps))],3), max_ms=round(gaps[-1],3))
+                p95_ms=round(gaps[rank-1],3), max_ms=round(gaps[-1],3))
 
 
 def numeric(value, lower=-math.inf, upper=math.inf):

@@ -29,7 +29,7 @@ import java.io.IOException
 import kotlin.concurrent.thread
 
 /** Trang chính: danh sách EXE, Tự kiểm, Tối ưu, Kết quả. Không dùng thư viện ngoài. */
-class MainActivity : Activity() {
+class MainActivity : PcHomeActivity() {
     private companion object { const val PICK = 1; const val COPY = 2; val SIZES = Store.SIZES + listOf("1024x768", "800x600") }
     private lateinit var page: LinearLayout
     private var vietnamese = false
@@ -47,12 +47,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        if (pcHome) return
         Look.initLanguage(this)
-        if (packageName == "com.vigil.pc") {
-            startActivity(Intent(this, DesktopActivity::class.java))
-            finish()
-            return
-        }
         vietnamese = Look.vi()
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; fitsSystemWindows = true; setPadding(dp(12), dp(4), dp(12), dp(4)) }
         box.addView(row(*listOf(Look.t("Chương trình", "Programs"), Look.t("Tự kiểm", "Tests"), Look.t("Tối ưu", "Tune"), Look.t("Kết quả", "Results")).mapIndexed { i, s -> button(s) { tab = i; show() } }.toTypedArray()))
@@ -66,13 +62,27 @@ class MainActivity : Activity() {
             request.isFile && request.length() in 1L..4096L) {
             val lines = runCatching { request.readLines() }.getOrNull()
             if (request.delete() && lines != null && lines.size in 2..5 && (lines.size < 5 || lines[4] in setOf("internal","external")) && (lines.size < 4 || lines[3] in setOf("0", "2")) &&
-                (lines.size == 2 || lines[2] in setOf("off", "on", "dispatch")) && lines[0] in setOf("configured","full")) {
+                (lines.size == 2 || lines[2] in setOf("off", "on", "dispatch", "apis", "apis-fresh", "cpu-cold", "cpu-strict", "cpu-reference")) && lines[0] in setOf("configured","full","desktop")) {
                 val exe = File(lines[1])
                 if (exe.isAbsolute && exe.extension.equals("exe", true) && exe.isFile && exe.canRead()) {
+                    // The shared desktop runs its own normal EnvironmentUi check.
+                    // Do not silently apply fullscreen-only overrides in this mode.
+                    if (lines[0] == "desktop") {
+                        if (lines.size == 3 && lines[2] in setOf("off", "apis")) {
+                            startActivity(Launch.qaDesktop(this, exe, lines[2] == "apis"))
+                            return
+                        }
+                        show()
+                        return
+                    }
                     EnvironmentUi(this).open(Program(exe.name, exe, emptyList())) {
                         val mask = if (lines[0] == "full") 31 else it.driverMask
+                        val audit = lines.getOrNull(2) in setOf("apis", "apis-fresh")
                         startActivity(Launch.intent(this, it.exe, it.args, mask,
-                            history = lines.getOrNull(2) != "off", dispatchOnly = lines.getOrNull(2) == "dispatch", qaTemp = lines.getOrNull(4)).apply {
+                            history = !audit && lines.getOrNull(2) != "off", dispatchOnly = lines.getOrNull(2) == "dispatch",
+                            qaTemp = lines.getOrNull(4), qaApis = audit,
+                            qaCpu = lines.getOrNull(2)?.takeIf { rule -> rule.startsWith("cpu-") }).apply {
+                            if (lines.getOrNull(2) == "apis-fresh") putExtra("qaFreshPrefix", true)
                             lines.getOrNull(3)?.toIntOrNull()?.let { mode -> putExtra("metric", mode) }
                         })
                     }
@@ -97,7 +107,7 @@ class MainActivity : Activity() {
     override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putInt("tab", tab) }
     override fun onResume() {
         super.onResume()
-        if (isFinishing || busy) return
+        if (pcHome || isFinishing || busy) return
         Look.initLanguage(this)
         if (vietnamese != Look.vi()) recreate() else show()
     }
@@ -197,6 +207,7 @@ class MainActivity : Activity() {
     @Deprecated("Requires AndroidX")
     override fun onActivityResult(ask: Int, result: Int, data: Intent?) {
         super.onActivityResult(ask, result, data)
+        if (pcHome) return
         val tree = data?.data ?: return
         if (result != RESULT_OK) return
         if (ask == PICK) {

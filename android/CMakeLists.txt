@@ -97,6 +97,12 @@ if(ANDROID) # bảng định vị nén, máy từ Android 9 đọc được
 endif()
 set(WRAP -Wl,--wrap=syscall -Wl,--wrap=_exit -Wl,--wrap=fork -Wl,--wrap=frame_present) # hieu_nang.c đếm khung, bionic.c thay memfd_create trên máy chặn nó, chuyen_man.c giữ app lại khi game con còn chạy
 
+if(ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_sources(engine PRIVATE qa_usb.c)
+    set_property(SOURCE ${ENGINE}/main.c ${ENGINE}/nt_core.c APPEND PROPERTY COMPILE_DEFINITIONS VIGIL_QA_USB)
+    list(APPEND WRAP -Wl,--wrap=read,--wrap=pread,--wrap=preadv,--wrap=mmap,--wrap=sendfile,--wrap=fopen)
+endif()
+
 add_library(vigilengine SHARED vigil_android.c)
 target_link_libraries(vigilengine PRIVATE engine android log m dl)
 target_link_options(vigilengine PRIVATE ${LINK} ${WRAP} -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/vigil.map)

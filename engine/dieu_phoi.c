@@ -204,6 +204,19 @@ static __thread Member *mine;
 static Member *members;
 static cpu_set_t online;
 static bool have_initial, running, active, loading, requested;
+// Android may narrow the process cpuset while the activity is hidden. The
+// effective mask of a pinned native worker can remain narrow after promotion.
+// Only repair restrictions also witnessed on the unpinned lifecycle thread.
+// All state here is protected by role_mu. Nothing is added to frame_present.
+static struct {
+    bool paused, settling;
+    int control_tid;
+    cpu_set_t foreground, background;
+    i64 deadline;
+    unsigned resumes, recovered, deferred, timeouts;
+} lifecycle;
+static unsigned config_epoch;
+static bool transitioning(void) { return lifecycle.paused || lifecycle.settling; }
 static i64 crowded_until; // nhân đỉnh đang bị việc khác giành: cho luồng chính sang nhân mạnh kế tiếp tới lúc này
 
 static _Atomic i64 shown_at;
@@ -266,12 +279,12 @@ static void observe(Member *r, const cpu_set_t *now) {
 }
 static bool observe_member(Member *r) {
     cpu_set_t now;
-    if (r->role == FREE || sched_getaffinity(r->tid, sizeof now, &now)) return false;
+    if (transitioning() || r->role == FREE || sched_getaffinity(r->tid, sizeof now, &now)) return false;
     observe(r, &now);
     return true;
 }
 static void move_member(Member *r, const cpu_set_t *mask) {
-    if (r->in_library) return;
+    if (transitioning() || r->in_library) return;
     cpu_set_t set;
     cpu_set_t allowed, current;
     CPU_AND(&allowed, &r->old, &online);
@@ -854,7 +867,100 @@ static void stop_roles(void) {
 }
 static int previous_level;
 static bool previous_role, previous_spread;
-static unsigned config_epoch;
+
+static bool proper_subset(const cpu_set_t *a, const cpu_set_t *b) {
+    cpu_set_t common;
+    CPU_AND(&common, a, b);
+    return CPU_COUNT(a) && CPU_EQUAL(&common, a) && !CPU_EQUAL(a, b);
+}
+static void sample_background_mask(void) {
+    cpu_set_t mask;
+    if (lifecycle.control_tid > 0 &&
+        !sched_getaffinity(lifecycle.control_tid, sizeof mask, &mask) &&
+        proper_subset(&mask, &lifecycle.foreground))
+        lifecycle.background = mask;
+}
+static void reset_window(void) {
+    spread_main = -1;
+    spread = (SpreadState){0};
+    primary.pending = -1;
+    crowded_until = hint_expiry = 0;
+    atomic_store(&tail_pending, false);
+    atomic_store(&dependency, 0);
+    for (Member *r = members; r; r = r->next) {
+        r->sampled = r->heavy = r->extra = false;
+        r->strong_until = 0;
+        r->spent = 0;
+        r->spread = 0;
+        atomic_store(&r->tail_at, 0);
+    }
+}
+void role_app_background(bool background) {
+    pthread_mutex_lock(&role_mu);
+    int tid = (int)syscall(SYS_gettid);
+    if (lifecycle.control_tid != tid) {
+        lifecycle.control_tid = tid;
+        CPU_ZERO(&lifecycle.foreground);
+        CPU_ZERO(&lifecycle.background);
+    }
+    if (background != lifecycle.paused) {
+        lifecycle.paused = background;
+        config_epoch++;
+        if (background) {
+            if (!lifecycle.settling) CPU_ZERO(&lifecycle.background);
+            lifecycle.settling = false;
+            sample_background_mask();
+        } else {
+            lifecycle.resumes++;
+            reset_window();
+            lifecycle.settling = running && CPU_COUNT(&lifecycle.background);
+            lifecycle.deadline = mono() + 1500000000ll;
+            atomic_fetch_add(&core_epoch, 1);
+        }
+    }
+    if (!transitioning())
+        (void)sched_getaffinity(tid, sizeof lifecycle.foreground, &lifecycle.foreground);
+    pthread_mutex_unlock(&role_mu);
+}
+// Called by the existing scheduler, never by the UI. Do not widen an app's
+// explicit pin, a new worker, a borrowed library thread, or a restricted CPU set.
+static bool resume_roles(i64 now) {
+    if (!lifecycle.settling) return true;
+    cpu_set_t current, expected;
+    CPU_AND(&expected, &online, &lifecycle.foreground);
+    if (sched_getaffinity(lifecycle.control_tid, sizeof current, &current) ||
+        !CPU_COUNT(&expected) || !CPU_EQUAL(&expected, &current)) {
+        if (now < lifecycle.deadline) { lifecycle.deferred++; return false; }
+        lifecycle.timeouts++;
+        lifecycle.settling = false;
+        return true; // promotion did not complete, respect the effective limits
+    }
+    for (Member *r = members; r; r = r->next) {
+        if (!r->moved || r->in_library || r->role == FREE || r->role == BACKGROUND) continue;
+        cpu_set_t effective, prior, limited, available;
+        CPU_AND(&prior, &r->applied, &online);
+        CPU_AND(&limited, &prior, &lifecycle.background);
+        CPU_AND(&available, &r->old, &online);
+        if (!CPU_COUNT(&prior)) continue;
+        if (!CPU_COUNT(&limited)) {
+            // When the pinned CPU disappears from a cpuset, the kernel can
+            // fall back to the entire group. Never infer this from a lone CPU.
+            CPU_AND(&limited, &available, &lifecycle.background);
+            if (CPU_COUNT(&limited) < 2 || !proper_subset(&limited, &available)) continue;
+        } else if (!proper_subset(&limited, &prior)) continue;
+        if (sched_getaffinity(r->tid, sizeof effective, &effective) ||
+            !CPU_EQUAL(&effective, &limited)) continue;
+        CPU_AND(&prior, &available, &current);
+        if (!CPU_EQUAL(&prior, &available)) continue;
+        // Record the kernel's actual mask and let position() apply the next
+        // policy once. A failed write stays visible and can be retried.
+        r->applied = effective;
+        lifecycle.recovered++;
+    }
+    lifecycle.foreground = current;
+    lifecycle.settling = false;
+    return true;
+}
 static void *role_loop(void *unused) {
     (void)unused;
     Hardware h;
@@ -867,7 +973,11 @@ static void *role_loop(void *unused) {
     while (roles_enabled() && h.n > 1) {
         if (seen != config_epoch) {
             seen = config_epoch;
-            sample_at = 0;
+            previous_sample = sample_at = 0;
+        }
+        if (lifecycle.paused) {
+            sample_background_mask();
+            goto sleep_role;
         }
         i64 now = mono();
         bool update = false;
@@ -882,13 +992,16 @@ static void *role_loop(void *unused) {
             }
             pthread_mutex_lock(&role_mu);
             if (!roles_enabled()) break;
-            if (!probe_roles(&h, &up)) {
+            if (lifecycle.paused || seen != config_epoch) continue;
+            bool viable = probe_roles(&h, &up);
+            if (!resume_roles(now)) goto sleep_role;
+            if (!viable) {
                 if (active) stop_roles();
                 sample_at = now + 1000000000ll;
                 continue;
             }
             i64 period = balance_level() ? 350000000 : 1000000000ll;
-            sample_threads(!active, previous_sample ? now - previous_sample : period);
+            sample_threads(!active || !previous_sample, previous_sample ? now - previous_sample : period);
             previous_sample = now;
             sample_at = now + period;
             update = true;
@@ -902,11 +1015,15 @@ static void *role_loop(void *unused) {
             for (Member *r = members; r; r = r->next) position(r);
         }
 sleep_role:
+        ;
+        long sleep_ns = lifecycle.paused ? 150000000 : lifecycle.settling ? 50000000 :
+            (balance_level() == 3 || opt_on(OPT_SYNC_TAIL) ? 10000000 : 50000000);
         pthread_mutex_unlock(&role_mu);
-        struct timespec delay = {0, balance_level() == 3 || opt_on(OPT_SYNC_TAIL) ? 10000000 : 50000000};
+        struct timespec delay = {0, sleep_ns};
         nanosleep(&delay, NULL);
         pthread_mutex_lock(&role_mu);
     }
+    lifecycle.settling = false;
     if (active) stop_roles();
     running = false;
     pthread_mutex_unlock(&role_mu);
@@ -1252,6 +1369,10 @@ void frame_report(FILE *f) {
             tier_text, primary.current, primary.changes, fastest);
     if (opt_on(OPT_SYNC_BALANCE))
         fprintf(f, "nhip.canbang=%d Present tid=%d, nhân riêng %d\n", balance_level(), atomic_load(&presenter), reserved_cpu);
+    if (lifecycle.resumes)
+        fprintf(f, "nhip.resume transitions=%u matched=%u deferred=%u timeout=%u fg_cpus=%d bg_cpus=%d\n",
+                lifecycle.resumes, lifecycle.recovered, lifecycle.deferred, lifecycle.timeouts,
+                (int)CPU_COUNT(&lifecycle.foreground), (int)CPU_COUNT(&lifecycle.background));
     pthread_mutex_unlock(&role_mu);
     opt_unit(OPT_SYNC_PACE, "µs giữ khung");
     pthread_mutex_lock(&mu);

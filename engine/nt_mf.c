@@ -250,6 +250,81 @@ static Buf *buf_new(u32 max, u32 align) {
 F(MFCreateMemoryBuffer) { if (!P(void *, 1)) return E_POINTER; void *b = buf_new(U32(0), 15); *P(void *, 1) = b; return b ? S_OK : E_OUTOFMEMORY; }
 F(MFCreateAlignedMemoryBuffer) { if (!P(void *, 2)) return E_POINTER; const u32 a = U32(1); if (a & (a + 1) || a > 4095) return E_INVALIDARG; void *b = buf_new(U32(0), MAX(a, 15)); *P(void *, 2) = b; return b ? S_OK : E_OUTOFMEMORY; }
 
+// A view keeps a COM reference, never a raw address past Unlock. Forward Lock
+// to support a caller's own IMFMediaBuffer (and nested views), not just Buf.
+typedef struct {
+    u64 vt;
+    _Atomic u32 ref, current;
+    void *source;
+    u32 offset, length;
+} MediaView;
+#define MV P(MediaView, 0)
+F(mv_qi) {
+    const Guid *id = P(Guid, 1);
+    void **out = P(void *, 2);
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!id) return E_POINTER;
+    if (!guid_eq(id, &IID_IUnknown) && !guid_eq(id, &IID_IMFMediaBuffer)) return E_NOINTERFACE;
+    *out = MV;
+    atomic_fetch_add(&MV->ref, 1);
+    return S_OK;
+}
+F(mv_addref) { return atomic_fetch_add(&MV->ref, 1) + 1; }
+F(mv_release) {
+    MediaView *v = MV;
+    u32 n = atomic_fetch_sub(&v->ref, 1) - 1;
+    if (!n) { release(v->source); free(v); }
+    return n;
+}
+F(mv_lock) {
+    MediaView *v = MV;
+    u8 **out = P(u8 *, 1), *base = NULL;
+    u32 *max = P(u32, 2), *length = P(u32, 3), capacity = 0;
+    if (!out) return E_POINTER;
+    *out = NULL;
+    u64 a[] = { (u64)&base, (u64)&capacity, 0 };
+    u32 hr = com_call(v->source, 3, 3, a);
+    if ((i32)hr < 0) return hr;
+    if ((!base && (v->offset || v->length)) || v->offset > capacity || v->length > capacity - v->offset) {
+        com_call(v->source, 4, 0, NULL);
+        return E_INVALIDARG;
+    }
+    *out = base ? base + v->offset : NULL;
+    if (max) *max = v->length;
+    if (length) *length = v->current;
+    return S_OK;
+}
+F(mv_unlock) { return com_call(MV->source, 4, 0, NULL); }
+F(mv_cur) { if (!P(u32, 1)) return E_POINTER; *P(u32, 1) = MV->current; return S_OK; }
+F(mv_set) { if (U32(1) > MV->length) return E_INVALIDARG; MV->current = U32(1); return S_OK; }
+F(mv_max) { if (!P(u32, 1)) return E_POINTER; *P(u32, 1) = MV->length; return S_OK; }
+#undef MV
+static const ApiFn view_methods[] = {
+    f_mv_qi, f_mv_addref, f_mv_release, f_mv_lock, f_mv_unlock, f_mv_cur, f_mv_set, f_mv_max
+};
+F(MFCreateMediaBufferWrapper) {
+    void *source = P(void, 0);
+    u32 off = U32(1), n = U32(2), valid = 0;
+    MediaView **out = P(MediaView *, 3);
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!source) return E_POINTER;
+    u64 a = (u64)&valid;
+    u32 hr = com_call(source, 5, 1, &a);
+    if ((i32)hr < 0) return hr;
+    if (off > valid || n > valid - off) return E_OUTOFMEMORY;
+    MediaView *v = calloc(1, sizeof *v);
+    if (!v) return E_OUTOFMEMORY;
+    v->vt = com_vtable("IMFMediaBuffer", view_methods, COUNT(view_methods));
+    atomic_init(&v->ref, 1);
+    atomic_init(&v->current, n);
+    addref(source);
+    v->source = source; v->offset = off; v->length = n;
+    *out = v;
+    return S_OK;
+}
+
 // ======== mẫu ========
 
 typedef struct { Attr a; u32 flags; i64 time, dur; bool has_time, has_dur; void *buf[16]; int nbuf; } Sample;
@@ -1257,7 +1332,7 @@ const Api api_mf[] = {
     { "msvproc", "DllGetClassObject", f_vproc_factory, NULL },
     { "msvproc", "DllCanUnloadNow", f_video_keep_loaded, NULL },
     PLAT(MFStartup), { "mfplat", "MFShutdown", f_ok, NULL }, { "mfplat", "MFLockPlatform", f_ok, NULL }, { "mfplat", "MFUnlockPlatform", f_ok, NULL }, { "mfplat", "MFUnlockWorkQueue", f_ok, NULL }, { "mfplat", "MFLockWorkQueue", f_ok, NULL },
-    PLAT(MFCreateAttributes), PLAT(MFCreateMediaType), PLAT(MFCreateSample), PLAT(MFCreateMemoryBuffer), PLAT(MFCreateAlignedMemoryBuffer), PLAT(MFCreateFile), PLAT(MFCreateMFByteStreamOnStream), PLAT(MFCreateAsyncResult),
+    PLAT(MFCreateAttributes), PLAT(MFCreateMediaType), PLAT(MFCreateSample), PLAT(MFCreateMemoryBuffer), PLAT(MFCreateMediaBufferWrapper), PLAT(MFCreateAlignedMemoryBuffer), PLAT(MFCreateFile), PLAT(MFCreateMFByteStreamOnStream), PLAT(MFCreateAsyncResult),
     PLAT(MFPutWorkItem), PLAT(MFPutWorkItem2), PLAT(MFPutWorkItemEx), PLAT(MFInvokeCallback), PLAT(MFAllocateWorkQueue), PLAT(MFGetSystemTime), PLAT(MFTEnumEx), PLAT(MFTEnum),
     PLAT(MFCreateSourceResolver), E1("mf", MFCreateSourceResolver), PLAT(MFCreateDXGIDeviceManager), PLAT(MFCreateEventQueue), PLAT(MFCreateMediaEvent), PLAT(MFCreate2DMediaBuffer), PLAT(MFCreateCollection), PLAT(MFCreateStreamDescriptor), PLAT(MFCreatePresentationDescriptor),
     PLAT(MFCalculateImageSize), PLAT(MFGetStrideForBitmapInfoHeader), PLAT(MFCopyImage), PLAT(MFFrameRateToAverageTimePerFrame), PLAT(MFAverageTimePerFrameToFrameRate), PLAT(MFCreateWaveFormatExFromMFMediaType), PLAT(MFInitMediaTypeFromWaveFormatEx), { "mfplat", "MFTRegisterLocal", f_ok, NULL }, { "mfplat", "MFTRegisterLocalByCLSID", f_ok, NULL }, { "mfplat", "MFTUnregisterLocal", f_ok, NULL }, { "mfplat", "MFTUnregisterLocalByCLSID", f_ok, NULL },

@@ -86,19 +86,70 @@ static int own_image(struct dl_phdr_info *i, size_t n, void *arg) {
     return 1;
 }
 static bool make_dir(const char *p) { return !mkdir(p, 0700) || errno == EEXIST; }
-static void trim(void) { // bỏ bớt tệp cũ. Ai đang mở thì vẫn dùng được bản đã ánh xạ của mình
-    for (int turn = 0; turn < 64; turn++) {
-        DIR *d = opendir(dir); if (!d) return;
-        u64 total = 0; char old[1400] = ""; i64 when = INT64_MAX; struct stat st; char p[1400];
-        for (struct dirent *e; (e = readdir(d)); ) {
-            snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
-            if (e->d_name[0] == '.' || stat(p, &st) || !S_ISREG(st.st_mode)) continue;
-            total += (u64)st.st_blocks * 512;
-            if ((i64)st.st_mtime < when) when = st.st_mtime, memcpy(old, p, sizeof old);
+// One directory scan per process, even when a large cache needs many evictions.
+// Only consider names produced by file_open. Never follow symlinks or remove a
+// file a writer owns. Missing, replaced or recently touched entries can wait.
+enum { TRIM_LIMIT = 64 };
+typedef struct {
+    char name[17];
+    ino_t ino;
+    struct timespec touched;
+} TrimFile;
+static bool cache_entry(const char *p) {
+    for (unsigned i = 0; i < 16; i++)
+        if ((unsigned)(p[i] - '0') > 9 && (unsigned)(p[i] - 'a') > 5) return false;
+    return !p[16];
+}
+static int trim_order(const TrimFile *a, const TrimFile *b) {
+    if (a->touched.tv_sec != b->touched.tv_sec)
+        return a->touched.tv_sec < b->touched.tv_sec ? -1 : 1;
+    if (a->touched.tv_nsec != b->touched.tv_nsec)
+        return a->touched.tv_nsec < b->touched.tv_nsec ? -1 : 1;
+    return strcmp(a->name, b->name);
+}
+static void trim_to(u64 limit) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    const int parent = dirfd(d);
+    u64 total = 0;
+    TrimFile oldest[TRIM_LIMIT];
+    unsigned count = 0;
+    for (struct dirent *e; (e = readdir(d)); ) {
+        const char *name = e->d_name;
+        if (!cache_entry(name)) continue;
+        struct stat st;
+        if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) continue;
+        total += (u64)st.st_blocks * 512;
+        if (!st.st_blocks) continue;
+        TrimFile entry = { .ino = st.st_ino, .touched = st.st_mtim };
+        memcpy(entry.name, name, sizeof entry.name);
+        // Keep at most 64 candidates sorted by oldest access (futimens on open).
+        unsigned lo = 0, hi = count;
+        if (count == TRIM_LIMIT && trim_order(&entry, &oldest[TRIM_LIMIT-1]) >= 0) continue;
+        while (lo < hi) {
+            unsigned mid = (lo + hi) / 2;
+            if (trim_order(&entry, &oldest[mid]) < 0) hi = mid;
+            else lo = mid + 1;
         }
-        closedir(d);
-        if (total <= DIR_MAX || !old[0] || unlink(old)) return;
+        unsigned last = count < TRIM_LIMIT ? count : TRIM_LIMIT-1;
+        if (lo < last) memmove(oldest + lo + 1, oldest + lo, (last - lo) * sizeof entry);
+        oldest[lo] = entry;
+        if (count < TRIM_LIMIT) count++;
     }
+    for (unsigned i = 0; total > limit && i < count; i++) {
+        const TrimFile *e = &oldest[i];
+        int fd = openat(parent, e->name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) continue;
+        struct stat st;
+        if (!flock(fd, LOCK_EX | LOCK_NB) && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+            st.st_ino == e->ino && st.st_mtim.tv_sec == e->touched.tv_sec &&
+            st.st_mtim.tv_nsec == e->touched.tv_nsec && !unlinkat(parent, e->name, 0)) {
+            const u64 bytes = (u64)st.st_blocks * 512;
+            total = total > bytes ? total - bytes : 0;
+        }
+        close(fd);
+    }
+    closedir(d);
 }
 void cache_start(u64 options) {
     Self_ s = { 0, (u64)&cache_start };
@@ -114,7 +165,7 @@ static bool place(void) { // thư mục chỉ biết được sau khi nt_core.c 
     state = -1;
     snprintf(dir, sizeof dir, "%s/.vigil", vg_root); if (!make_dir(dir)) return false;
     snprintf(dir, sizeof dir, "%s/.vigil/ma", vg_root); if (!make_dir(dir)) return false;
-    trim();
+    trim_to(DIR_MAX);
     state = 1;
     return true;
 }
@@ -135,7 +186,15 @@ static inline u32 *probe_index(Store *f, u32 hash, u64 rip, u32 tso_) {
     }
 }
 static void put(Store *f, u32 at) {
+    const Head *h = (const Head *)(f->map + at);
+    u32 hash = spot(h->rip, h->tso);
     if (!f->index || (f->count + 1) * 2 > f->mask + 1) {
+        // Regenerated blocks replace an existing key. At the 50% threshold,
+        // avoid faulting every old header back in just to reinsert that key.
+        if (f->index) {
+            u32 *e = probe_index(f, hash, h->rip, h->tso);
+            if (*e) { *e = (at << 4) | index_tag(hash); return; }
+        }
         u32 n = f->index ? (f->mask + 1) * 2 : 1024;
         // Estimate two slots per KiB on reopen. Continue to grow for smaller records.
         if (!f->index) while (n < f->room / 512) n *= 2;
@@ -153,8 +212,6 @@ static void put(Store *f, u32 at) {
         free(f->index);
         f->index = t; f->mask = n - 1;
     }
-    const Head *h = (const Head *)(f->map + at);
-    u32 hash = spot(h->rip, h->tso);
     u32 *e = probe_index(f, hash, h->rip, h->tso);
     if (!*e) f->count++;
     *e = (at << 4) | index_tag(hash);

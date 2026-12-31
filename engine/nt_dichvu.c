@@ -191,7 +191,9 @@ typedef struct {
     u32 failures,reported;
 } Slot;
 static Slot *slots;
-static char directory[PATH_MAX-300], filename[PATH_MAX];
+extern const char *vg_rpc_session(void);
+static const char *directory;
+static char filename[PATH_MAX];
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static pthread_once_t trigger_once=PTHREAD_ONCE_INIT;
 static void init_triggers(void);
@@ -200,15 +202,9 @@ static bool lock_byte(int fd, int type, int index) {
     return fcntl(fd, F_OFD_SETLK, &l) == 0;
 }
 static void init(void) {
-    struct stat st = {0};
-    const char *run = getenv("VIGIL_RUN");
-    if (run && *run) snprintf(directory, sizeof directory, "%s", run);
-    else if (!access("/tmp", W_OK | X_OK)) {
-        stat(vg_root, &st);
-        snprintf(directory, sizeof directory, "/tmp/vigil-%u-%llx.%llx", getuid(),
-                 (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
-    } else snprintf(directory, sizeof directory, "%s.run", vg_root);
-    if (lstat(directory, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) return;
+    struct stat st;
+    directory = vg_rpc_session();
+    if (!directory || lstat(directory, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) return;
     snprintf(filename, sizeof filename, "%s/services-v3", directory);
     int fd = open(filename, O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC, 0600);
     if (fd < 0) return;
@@ -650,6 +646,12 @@ typedef struct { u8 *base; u32 cap,used; bool wide; } Buffer;
 static void *append(Buffer *b, const char *s, bool multi) {
     if (!s) { b->base=NULL; return NULL; }
     u32 n = encode(NULL,s,b->wide,multi);
+    // SCM sizes ANSI replies before converting the UTF-16 payload in place.
+    // The local ANSI encoding is UTF-8, which can also be larger.
+    if (!b->wide) {
+        u32 wide = encode(NULL,s,true,multi);
+        if (wide>n) n=wide;
+    }
     void *p = b->base && b->used+n <= b->cap ? b->base+b->used : NULL;
     if (p) encode(p,s,b->wide,multi);
     b->used += n;
@@ -669,6 +671,11 @@ static void *ptr_at(const void *p, unsigned i) {
     return (void *)value;
 }
 static void store_ptr(void *dst,void *value) { memcpy(dst,&value,wow_on ? 4 : 8); }
+static void *config_string(Buffer *b,const char *s,bool multi) {
+    u32 mask=wow_on ? 3 : 7;
+    b->used=(b->used+mask)&~mask;
+    return append(b,s,multi);
+}
 AW(QueryServiceConfig) {
     REQUIRE(1,QUERY_CONFIG);
     GUARD;
@@ -681,11 +688,12 @@ AW(QueryServiceConfig) {
     STRING(deps,readstr(n,"DependOnService",""));
     STRING(account,readstr(n,"ObjectName","LocalSystem"));
     STRING(display,readstr(n,"DisplayName",n));
-    q.image = append(&b,image,false);
-    q.group = append(&b,group,false);
-    q.deps = append(&b,deps,true);
-    q.account = append(&b,account,false);
-    q.display = append(&b,display,false);
+    if (!image || !group || !deps || !account || !display) return fail(c,8);
+    q.image = config_string(&b,image,false);
+    q.group = config_string(&b,group,false);
+    q.deps = config_string(&b,deps,true);
+    q.account = config_string(&b,account,false);
+    q.display = config_string(&b,display,false);
     if (!finish(c,&b,P(u32,3))) return 0;
     if (wow_on) {
         u32 x[]={q.type,q.start,q.error,(u32)(u64)q.image,(u32)(u64)q.group,q.tag,
@@ -949,24 +957,38 @@ static bool needed(const char *name) {
     return false;
 }
 static u64 enumerate(Cpu *c, bool w, bool ex, bool dependent) {
-    REQUIRE(dependent,dependent ? ENUM_DEPENDENTS : ENUM_SERVICES);
     int i = dependent ? 2 : ex ? 4 : 3;
     u32 type = dependent ? ~0u : U32(i-2), state = U32(i-1);
     u8 *base = P(u8,i);
     u32 cap = base ? U32(i+1) : 0, *bytes = P(u32,i+2), *count = P(u32,i+3);
     u32 *resume = dependent ? NULL : P(u32,i+4);
     if (ex && U32(1)) return fail(c,124);
-    if (!bytes || !count || !state || state>3 || !type || (!dependent && (type & ~0x3ffu))) return fail(c,87);
+    if (!bytes || !count) return fail(c,87);
+    u32 first=resume ? *resume : 0;
+    // Windows validates the resume cursor before initializing RPC outputs.
+    if (first>262144) return fail(c,1783);
+    *bytes = *count = 0;
+    REQUIRE(dependent,dependent ? ENUM_DEPENDENTS : ENUM_SERVICES);
+    if (!state || state>3 || !type || (!dependent && (type & ~0x3ffu))) return fail(c,87);
     STRING(group,ex ? text(P(void,i+5),w,false) : NULL);
+    if (ex && arg(c,i+5) && !group) return fail(c,87);
+    bool known=!group || !*group;
     GUARD;
     STRING(names,all_names());
     if (!names) return fail(c,8);
     if (temporary(base)) return fail(c,unsupported("WOW EnumServicesStatus",50));
-    u32 index=0, first=resume ? *resume : 0, stride=wow_on ? (ex ? 44 : 36) : (ex ? 56 : 48);
-    *bytes = *count = 0;
-    if (resume) *resume=0;
+    u32 index=0, stride=wow_on ? (ex ? 44 : 36) : (ex ? 56 : 48);
+    cap &= ~1u;
     EACH(n,names) {
-        if (index++ < first) continue;
+        index++;
+        if (index<=first && known) continue;
+        if (group) {
+            STRING(g,readstr(n,"Group",""));
+            if (!g) return fail(c,8);
+            if (svc_compare(group,g)) continue;
+            known=true;
+            if (index<=first) continue;
+        }
         Slot *s = lookup(n,guard,false);
         Status st = s ? s->status : (Status){ .type=number(n,"Type"), .state=STOPPED };
         int id=backend(n);
@@ -974,14 +996,13 @@ static u64 enumerate(Cpu *c, bool w, bool ex, bool dependent) {
         st = shown(st);
         if (!(st.type&type) || !(state & (st.state==STOPPED ? 2 : 1))) continue;
         if (dependent && !depends(n,h->slot->name)) continue;
-        if (group) {
-            STRING(g,readstr(n,"Group",""));
-            if (svc_compare(group,g)) continue;
-        }
         STRING(display,readstr(n,"DisplayName",n));
-        u32 size = encode(NULL,n,w,false)+encode(NULL,display,w,false);
+        if (!display) return fail(c,8);
+        Buffer measure = { NULL,0,0,w };
+        append(&measure,n,false);
+        append(&measure,display,false);
+        u32 size = (measure.used+1)&~1u;
         if (*bytes || stride*(*count+1)+size > cap) {
-            if (!*bytes && resume) *resume=index-1;
             *bytes += stride+size;
             continue;
         }
@@ -994,7 +1015,10 @@ static u64 enumerate(Cpu *c, bool w, bool ex, bool dependent) {
         store_ptr(entry,pair[0]);
         store_ptr(entry+(wow_on ? 4 : 8),pair[1]);
         memcpy(entry+(wow_on ? 8 : 16),&st,ex ? 36 : 28);
+        if (resume) *resume=index;
     }
+    if (!known) return fail(c,1060);
+    if (!*bytes && *count && resume) *resume=0;
     return *bytes ? fail(c,234) : 1;
 }
 AW(EnumServicesStatus) { return enumerate(c,w,false,false); }
@@ -1144,8 +1168,9 @@ static void recover(void *argp) {
     if (rc || atomic_load(&exiting)) return;
     int fd AUTO(leave)=enter(now()+5000);
     Slot *s=job->slot;
-    if (fd<0 || s->inode!=job->inode || s->deleted) return;
+    if (fd<0 || s->inode!=job->inode) return;
     if (s->status.pid) stopped(s,1067);
+    if (s->deleted) { reap(s,fd); return; }
     if (s->reported && (!s->status.error || !number(s->name,"FailureActionsOnNonCrashFailures"))) return;
     FailureDisk *f AUTO(release)=failure_read(s->name);
     if (!f || !f->count) return;
@@ -1179,11 +1204,9 @@ static void recover(void *argp) {
     }
 }
 static void monitor_failure(Slot *s,u64 handle) {
-    FailureDisk *f AUTO(release)=failure_read(s->name);
-    if (!f || !f->count || !s->inode) return;
-    bool restart=false;
-    for (u32 i=0;i<f->count;i++) if (*((u8 *)f+f->actions+8*i)==1) restart=true;
-    if (!restart) return;
+    // Unexpected exits must wake StartService, ControlService and subscribers
+    // even when the service has no configured recovery actions.
+    if (!s->inode) return;
     Recovery *job=malloc(sizeof *job);
     if (job) {
         *job=(Recovery){s,handle_get(handle,OBJ_EVENT),s->inode};
@@ -1191,7 +1214,7 @@ static void monitor_failure(Slot *s,u64 handle) {
         obj_put(job->process);
         free(job);
     }
-    unsupported("SC_ACTION_RESTART",8);
+    unsupported("service process monitor",8);
 }
 AW(StartService) {
     REQUIRE(1,START);

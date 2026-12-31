@@ -337,10 +337,52 @@ F(CallNtPowerInformation) { // (mức, vào, n, ra, n)
     memcpy(o, b, n); return 0;
 }
 F(GetPwrCapabilities) { memset(P(void, 0), 0, 76); return 1; }
-F(PowerGetActiveScheme) { static const u8 g[16] = { 0x22, 0x42, 0x1b, 0x38, 0x94, 0xf6, 0xf0, 0x41, 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e }; u8 *p = heap_alloc(&proc_heap, 16, false); memcpy(p, g, 16); *P(u64, 1) = (u64)p; return 0; }
-F(PowerSetActiveScheme) { return 5; }
-F(PowerReadACValueIndex) { return 2; }
-F(PowerReadDCValueIndex) { return 2; }
+static const u8 active_scheme[16] = {
+    0x22,0x42,0x1b,0x38,0x94,0xf6,0xf0,0x41,0x96,0x85,0xff,0x5b,0xb2,0x60,0xdf,0x2e
+};
+F(PowerGetActiveScheme) {
+    if (!arg(c,1)) return E_PARAM;
+    u8 *p = heap_alloc(&proc_heap, sizeof active_scheme, false);
+    if (!p) return E_MEMORY;
+    memcpy(p, active_scheme, sizeof active_scheme);
+    *P(u64,1) = (u64)p;
+    return 0;
+}
+F(PowerSetActiveScheme) { return E_ACCESS; }
+// Android provides a single screen inactivity setting for both power
+// sources. Only expose an actual value, never invent a desktop power plan.
+static u32 power_setting(Cpu *c, bool index) {
+    static const u8 display[16] = {
+        0x5f,0xb9,0x16,0x75,0x76,0xf7,0x64,0x44,0x8c,0x53,0x06,0x16,0x7f,0x40,0xcc,0x99
+    };
+    static const u8 idle[16] = {
+        0x21,0xc0,0x0b,0x3c,0xa8,0xc8,0x07,0x4e,0xa9,0x73,0x6b,0x14,0xcb,0xcb,0x2b,0x7e
+    };
+    if (!arg(c,1) || !arg(c,3) || !arg(c,index ? 4 : 6)) return E_PARAM;
+    if (arg(c,0) || memcmp(P(u8,1), active_scheme, 16) ||
+        (arg(c,2) && memcmp(P(u8,2), display, 16)) || memcmp(P(u8,3), idle, 16))
+        return E_NOFILE;
+    const char *s = getenv("VIGIL_DISPLAY_IDLE_S");
+    if (!s || !*s || strspn(s, "0123456789") != strlen(s)) return E_NOFILE;
+    u64 v = strtoull(s, NULL, 10);
+    if (v > UINT32_MAX) return E_NOFILE;
+    u32 seconds = (u32)v;
+    if (index) {
+        memcpy(P(void,4), &seconds, sizeof seconds);
+        return 0;
+    }
+    u32 supplied = *P(u32,6);
+    *P(u32,6) = sizeof seconds;
+    if (arg(c,4)) *P(u32,4) = 4; // REG_DWORD
+    if (!arg(c,5)) return 0;
+    if (supplied < sizeof seconds) return E_MOREDATA;
+    memcpy(P(void,5), &seconds, sizeof seconds);
+    return 0;
+}
+F(PowerReadACValueIndex) { return power_setting(c, true); }
+F(PowerReadDCValueIndex) { return power_setting(c, true); }
+F(PowerReadACValue) { return power_setting(c, false); }
+F(PowerReadDCValue) { return power_setting(c, false); }
 F(PowerWriteACValueIndex) { return 5; }
 F(PowerWriteDCValueIndex) { return 5; }
 F(PowerEnumerate) { return 259; }
@@ -522,7 +564,7 @@ static void stubs_make(void) {
     S(SetCurrentProcessExplicitAppUserModelID) S(GetCurrentProcessExplicitAppUserModelID) S2(FindExecutable) S2(DoEnvironmentSubst) UE2(GetUserProfileDirectory) UE2(GetProfilesDirectory) UE2(GetAllUsersProfileDirectory) UE2(GetDefaultUserProfileDirectory) UE(GetProfileType) UE2(LoadUserProfile) UE(UnloadUserProfile) UE(CreateEnvironmentBlock) \
     UE(DestroyEnvironmentBlock) UE2(ExpandEnvironmentStringsForUser) UE(CreateAppContainerProfile) UE(DeriveAppContainerSidFromAppContainerName) UE(DeleteAppContainerProfile) WT2(WTSEnumerateSessions) WT2(WTSQuerySessionInformation) WT(WTSFreeMemory) WT(WTSRegisterSessionNotification) WT(WTSRegisterSessionNotificationEx) \
     WT(WTSUnRegisterSessionNotification) WT(WTSUnRegisterSessionNotificationEx) WT(WTSQueryUserToken) WT2(WTSOpenServer) WT(WTSCloseServer) WT(WTSDisconnectSession) WT(WTSLogoffSession) WT(WTSTerminateProcess) WT2(WTSEnumerateProcesses) PW(CallNtPowerInformation) PW(GetPwrCapabilities) PW(PowerGetActiveScheme) PW(PowerSetActiveScheme) \
-    PW(PowerReadACValueIndex) PW(PowerReadDCValueIndex) PW(PowerWriteACValueIndex) PW(PowerWriteDCValueIndex) PW(PowerEnumerate) PW(PowerReadFriendlyName) PW(PowerSettingRegisterNotification) PW(PowerSettingUnregisterNotification) PW(PowerRegisterSuspendResumeNotification) PW(PowerUnregisterSuspendResumeNotification) \
+    PW(PowerReadACValue) PW(PowerReadDCValue) PW(PowerReadACValueIndex) PW(PowerReadDCValueIndex) PW(PowerWriteACValueIndex) PW(PowerWriteDCValueIndex) PW(PowerEnumerate) PW(PowerReadFriendlyName) PW(PowerSettingRegisterNotification) PW(PowerSettingUnregisterNotification) PW(PowerRegisterSuspendResumeNotification) PW(PowerUnregisterSuspendResumeNotification) \
     PW(PowerRegisterForEffectivePowerModeNotifications) PW(PowerUnregisterFromEffectivePowerModeNotifications) PW(PowerDeterminePlatformRole) PW(PowerDeterminePlatformRoleEx) PW(GetActivePwrScheme) PW(IsPwrHibernateAllowed) PW(IsPwrSuspendAllowed) PW(IsPwrShutdownAllowed) PW(SetSuspendState) \
     DH(SymInitialize) DH(SymInitializeW) DH(SymCleanup) DH(SymSetOptions) DH(SymGetOptions) DH(SymSetSearchPath) DH(SymSetSearchPathW) DH(SymRefreshModuleList) DH(SymLoadModuleEx) DH(SymLoadModuleExW) DH(SymLoadModule64) DH(SymUnloadModule64) DH(SymGetModuleBase64) DH(SymFunctionTableAccess64) DH(SymGetModuleInfo64) DH(SymFromAddr) \
     DH(SymFromAddrW) DH(SymGetSymFromAddr64) DH(SymGetLineFromAddr64) DH(SymGetLineFromAddrW64) DH(SymFromName) DH(SymEnumSymbols) DH(StackWalk64) DH(MiniDumpWriteDump) DH(ImageNtHeader) DH(ImageDirectoryEntryToData) DH(ImageDirectoryEntryToDataEx) DH(MakeSureDirectoryPathExists) DH(UnDecorateSymbolName) DH(EnumerateLoadedModules64)

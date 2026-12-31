@@ -72,7 +72,10 @@ F(SHDefExtractIconA) { return def_icon(c, false); }
 F(SHGetImageList) { if (P(u64, 2)) *P(u64, 2) = 0; return HR(HR_NOITF); }
 F(SHChangeNotifyRegister) { static _Atomic u32 n; return atomic_fetch_add(&n, 1) + 1; } // không bao giờ có tin báo, nhưng đăng ký được
 F(SHChangeNotifyDeregister) { return 1; }
-F(Shell_NotifyIconGetRect) { return HR(HR_FAIL); }
+F(Shell_NotifyIconGetRect) {
+    if (!arg(c,0) || !arg(c,1)) return HR(0x80070057);
+    return ban_icon_rect(P(void,0), P(void,1)) ? 0 : HR(HR_FAIL);
+}
 F(ShellAboutW) { return WINCALL("user32", "MessageBoxW", arg(c, 0), arg(c, 2), arg(c, 1), 0x40), 1; }
 F(ShellAboutA) { return WINCALL("user32", "MessageBoxA", arg(c, 0), arg(c, 2), arg(c, 1), 0x40), 1; }
 F(SHFreeNameMappings) { return 0; }
@@ -105,25 +108,107 @@ u32 shell_item_new(const char *path, void **o); u32 shell_items_new(char **path,
 u32 shell_item_new(const char *path, void **o) { Item *t = NULL; const u32 r = item_new(path, &t); *o = t; return r; }
 u32 shell_items_new(char **path, int n, void **o) { Items *t = NULL; const u32 r = items_new(path, n, &t); *o = t; return r; }
 const char *shell_item_path(void *item) { return ((Item *)item)->path; }
-typedef struct { u64 vt; _Atomic u32 ref; bool save; u32 opt, type; u16 *title, *name, *ext, *dir, *filter; char **got; int n; } Dialog;
+typedef struct DialogSink { struct DialogSink *next; void *client; u32 cookie; } DialogSink;
+typedef struct {
+    u64 vt; _Atomic u32 ref;
+    bool save; u32 opt,type;
+    u16 *title,*name,*ext,*dir,*filter; char **got; int n;
+    DialogSink *events;
+    u32 sequence;
+} Dialog;
+static void fd_dispose_events(Dialog *d) {
+    while (d->events) {
+        DialogSink *ev=d->events;
+        d->events=ev->next;
+        invoke(ev->client,2,0,NULL);
+        free(ev);
+    }
+}
+// A shell dialog lives on its owning STA. Sinks may unadvise themselves,
+// unadvise a neighbour or subscribe again inside OnFileOk. Never keep a
+// list cursor across a guest call or notify new subscriptions retroactively.
+static u32 fd_notify(Dialog *d,int slot) {
+    u32 until=d->sequence,after=0;
+    while (after<until) {
+        DialogSink *ev=d->events;
+        while (ev && ev->cookie<=after) ev=ev->next;
+        if (!ev || ev->cookie>until) break;
+        void *client=ev->client;
+        after=ev->cookie;
+        invoke(client,1,0,NULL);
+        u32 hr=invoke(client,slot,1,(u64[]){(u64)d});
+        invoke(client,2,0,NULL);
+        if (getenv("VIGIL_HISTORY") && slot==3)
+            fprintf(stderr,"[R315DLG] event=FileOk items=%d hr=%08x\n",d->n,hr);
+        if (slot==3 && (hr==1 || (hr&0x80000000u))) return hr;
+    }
+    return 0;
+}
 static void dlg_wipe(Dialog *t) { for (int i = 0; i < t->n; i++) free(t->got[i]); free(t->got); t->got = NULL; t->n = 0; }
 static const Guid IID_ModalWindow = { 0xb4db1657, 0x70d7, 0x485e, { 0x8e, 0x3e, 0x6f, 0xcb, 0x5a, 0x5c, 0x18, 0x02 } }, IID_FileDialog = { 0x42f85136, 0xdb7e, 0x439c, { 0x85, 0xf1, 0xe4, 0x07, 0x5d, 0x13, 0x5f, 0xc8 } }, IID_OpenDialog = { 0xd57c7288, 0xd4ad, 0x4768, { 0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60 } }, IID_SaveDialog = { 0x84bccd23, 0x5fde, 0x4cdb, { 0xae, 0xa4, 0xaf, 0x64, 0xb8, 0x3d, 0x78, 0xab } };
-COMMON(Dialog, fd, guid_eq(g, &IID_ModalWindow) || guid_eq(g, &IID_FileDialog) || guid_eq(g, P(Dialog, 0)->save ? &IID_SaveDialog : &IID_OpenDialog), dlg_wipe(t); free(t->title); free(t->name); free(t->ext); free(t->dir); free(t->filter))
+COMMON(Dialog, fd, guid_eq(g, &IID_ModalWindow) || guid_eq(g, &IID_FileDialog) || guid_eq(g, P(Dialog, 0)->save ? &IID_SaveDialog : &IID_OpenDialog), fd_dispose_events(t); dlg_wipe(t); free(t->title); free(t->name); free(t->ext); free(t->dir); free(t->filter))
 static void keep(u16 **d, const u16 *s) { free(*d); *d = s ? wdup(s) : NULL; }
 F(fd_show) { // qua GetOpenFileNameW, GetSaveFileNameW
+retry_pick: ;
     Dialog *t = P(Dialog, 0); dlg_wipe(t); struct { u32 size, pad; u64 owner, inst, filter, custom; u32 ncustom, index; u64 file; u32 nfile, pad2; u64 title; u32 ntitle, pad3; u64 dir, cap; u32 flags; u16 off, ext_at; u64 ext, data, hook, tmpl, r; u32 r2, more; } o = { .size = 152 }; const u32 cap = 32768; u16 *b = calloc(cap, 2); if (!b) return HR(HR_MEM);
     if (t->name) memcpy(b, t->name, MIN(wlen(t->name), (size_t)cap - 1) * 2);
     o.owner = arg(c, 1); o.filter = (u64)t->filter; o.index = t->type ? t->type : 1; o.file = (u64)b; o.nfile = cap; o.dir = (u64)t->dir; o.cap = (u64)t->title; o.ext = (u64)t->ext; o.flags = 0x80000 | (t->opt & 2 ? 2 : 0) | (t->opt & 0x200 ? 0x200 : 0) | (t->opt & 0x1000 ? 0x1000 : 0) | (t->opt & 0x800 ? 0x800 : 0) | 8;
-    const u64 r = WINCALL("comdlg32", t->save ? "GetSaveFileNameW" : "GetOpenFileNameW", (u64)&o); if (!r) { free(b); return 0x800704c7u; } // người dùng bỏ
+    bool folders = !t->save && (t->opt & 0x20u); // FOS_PICKFOLDERS
+    const u64 r = folders ? gui_pick_folder(&o) :
+        WINCALL("comdlg32", t->save ? "GetSaveFileNameW" : "GetOpenFileNameW", (u64)&o);
+    if (!r) { free(b); return 0x800704c7u; }
     t->type = o.index; char dir[4096]; w2a(b, -1, dir, sizeof dir); const u16 *p = b + wlen(b) + 1; t->got = calloc(1024, 8); if (!t->got) { free(b); return HR(HR_MEM); }
     if (!(o.flags & 0x200) || !*p) t->got[t->n++] = strdup(dir); else for (; *p && t->n < 1024; p += wlen(p) + 1) { char f[2048], full[6200]; w2a(p, -1, f, sizeof f); snprintf(full, sizeof full, "%s\\%s", dir, f); t->got[t->n++] = strdup(full); }
-    free(b); return 0;
+    free(b);
+    if (!t->n || !t->got[0]) { dlg_wipe(t); return HR(HR_MEM); }
+    if (folders) {
+        u16 *selected=task_w(t->got[0]);
+        if (selected) { keep(&t->dir,selected); proc_free(selected); }
+    }
+    if (getenv("VIGIL_HISTORY"))
+        fprintf(stderr,"[R315DLG] chosen=%s items=%d sink=%d\n",folders?"folder":"file",t->n,t->events!=NULL);
+    if (folders) fd_notify(t,5); // OnFolderChange
+    fd_notify(t,6);             // OnSelectionChange
+    u32 status=fd_notify(t,3);  // OnFileOk, GetResults is valid inside this callback
+    if (status==1) goto retry_pick;
+    if (status&0x80000000u) { dlg_wipe(t); return status; }
+    return 0;
 }
 F(fd_types) { Dialog *t = P(Dialog, 0); const struct { const u16 *name, *spec; } *k = P(void, 2); size_t n = 1; if (U32(1) && !k) return HR(HR_ARG); for (u32 i = 0; i < U32(1); i++) n += wlen(k[i].name) + wlen(k[i].spec) + 2; u16 *b = calloc(n + 1, 2), *q = b; if (!b) return HR(HR_MEM); for (u32 i = 0; i < U32(1); i++) { memcpy(q, k[i].name, wlen(k[i].name) * 2); q += wlen(k[i].name) + 1; memcpy(q, k[i].spec, wlen(k[i].spec) * 2); q += wlen(k[i].spec) + 1; } free(t->filter); t->filter = b; return 0; }
 F(fd_settype) { P(Dialog, 0)->type = U32(1); return 0; }
 F(fd_gettype) { if (!arg(c, 1)) return HR(HR_POINTER); *P(u32, 1) = P(Dialog, 0)->type; return 0; }
 F(fd_ok) { return 0; }
-F(fd_advise) { if (P(u32, 2)) *P(u32, 2) = 1; return 0; }
+F(fd_advise) {
+    Dialog *d=P(Dialog,0);
+    void *client=P(void,1);
+    u32 *cookie=P(u32,2);
+    if (!cookie) return HR(HR_POINTER);
+    *cookie=0;
+    if (!client) return HR(HR_ARG);
+    if (d->sequence==UINT32_MAX) return HR(HR_MEM);
+    DialogSink *ev=calloc(1,sizeof *ev);
+    if (!ev) return HR(HR_MEM);
+    invoke(client,1,0,NULL);
+    ev->client=client;
+    ev->cookie=++d->sequence;
+    DialogSink **link=&d->events;
+    while (*link) link=&(*link)->next;
+    *link=ev;
+    *cookie=ev->cookie;
+    return 0;
+}
+F(fd_unadvise) {
+    Dialog *d=P(Dialog,0);
+    for (DialogSink **link=&d->events;*link;link=&(*link)->next) {
+        DialogSink *ev=*link;
+        if (ev->cookie!=U32(1)) continue;
+        *link=ev->next;
+        invoke(ev->client,2,0,NULL);
+        free(ev);
+        return 0;
+    }
+    return HR(HR_ARG);
+}
 F(fd_setopt) { P(Dialog, 0)->opt = U32(1); return 0; }
 F(fd_getopt) { if (!arg(c, 1)) return HR(HR_POINTER); *P(u32, 1) = P(Dialog, 0)->opt; return 0; }
 F(fd_folder) { u64 w = 0; const u64 a[2] = { 0x80058000, (u64)&w }; if (arg(c, 1) && !invoke(P(void, 1), 5, 2, a) && w) { keep(&P(Dialog, 0)->dir, (u16 *)w); proc_free((void *)w); } return 0; }
@@ -135,7 +220,7 @@ F(fd_ext) { keep(&P(Dialog, 0)->ext, P(u16, 1)); return 0; }
 F(fd_result) { const Dialog *t = P(Dialog, 0); if (!arg(c, 1)) return HR(HR_POINTER); *P(u64, 1) = 0; return t->n ? item_new(t->got[0], P(Item *, 1)) : 0x8000ffffu; }
 F(fd_results) { const Dialog *t = P(Dialog, 0); if (!arg(c, 1)) return HR(HR_POINTER); *P(u64, 1) = 0; if (t->save) return HR(HR_NOTIMPL); return t->n ? items_new(t->got, t->n, P(Items *, 1)) : 0x8000ffffu; }
 static u32 dialog_make(bool save, const Guid *iid, void **out) {
-    static const ApiFn fn[] = { f_fd_qi, f_fd_add, f_fd_rel, f_fd_show, f_fd_types, f_fd_settype, f_fd_gettype, f_fd_advise, f_fd_ok, f_fd_setopt, f_fd_getopt, f_fd_folder, f_fd_folder, f_fd_getfolder, f_fd_getfolder, f_fd_setname, f_fd_getname, f_fd_title, f_fd_ok, f_fd_ok, f_fd_result, f_fd_ok, f_fd_ext, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_results, f_fd_results, f_fd_ok, NULL, NULL };
+    static const ApiFn fn[] = { f_fd_qi, f_fd_add, f_fd_rel, f_fd_show, f_fd_types, f_fd_settype, f_fd_gettype, f_fd_advise, f_fd_unadvise, f_fd_setopt, f_fd_getopt, f_fd_folder, f_fd_folder, f_fd_getfolder, f_fd_result, f_fd_setname, f_fd_getname, f_fd_title, f_fd_ok, f_fd_ok, f_fd_result, f_fd_ok, f_fd_ext, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_results, f_fd_results, f_fd_ok, NULL, NULL };
     Dialog *t = calloc(1, sizeof *t); if (!t) return HR(HR_MEM); t->vt = com_vtable(save ? "IFileSaveDialog" : "IFileOpenDialog", fn, 32); atomic_init(&t->ref, 1); t->save = save; t->opt = save ? 0x80a : 0x1808; const u64 a[2] = { (u64)iid, (u64)out }; const u32 r = invoke(t, 0, 2, a); invoke(t, 2, 0, NULL); return r;
 }
 static u32 open_make(const Guid *iid, void **out) { return dialog_make(false, iid, out); }

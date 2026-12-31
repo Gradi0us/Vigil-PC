@@ -19,6 +19,8 @@ enum { RING = 1024, HOT = 6, GROUP_MAX = 12 };
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;       // giữ rất ngắn: mỗi khung một lần, và app hỏi vài lần mỗi giây
 static float gap[RING]; static u32 put_at, get_at;
 static u64 last_ns; static _Atomic u64 count, gpu_ns;
+static _Atomic bool metrics_hidden;
+static _Atomic unsigned visibility_epoch;
 static u64 now_ns(clockid_t c) { struct timespec t; clock_gettime(c, &t); return (u64)t.tv_sec * 1000000000u + (u64)t.tv_nsec; }
 
 // ---- ADPF: có từ Android 13, hàm đổi luồng từ Android 14 ----
@@ -106,16 +108,35 @@ static int update_group(Manager *m, i32 *now, int k, const i32 *fallback, i64 t,
     }
     return k;
 }
+// Only the hint worker creates or closes ADPF sessions. In particular the
+// activity thread never waits for a binder call during onPause.
+static void end_hints(void) {
+    pthread_mutex_lock(&ph_mu);
+    if (session) ph.close(session);
+    session = NULL;
+    atomic_store(&hinted, 0);
+    pthread_mutex_unlock(&ph_mu);
+}
 static void *hint_main(void *arg) {
     (void)arg; enum { CAP = 512 };
     Hot *all = calloc(CAP, sizeof *all); Manager *m = ph_load() ? ph.manager() : NULL;
     if (!all || !m) { free(all); return NULL; }
     i32 had[GROUP_MAX] = { 0 }; int had_n = 0, n = 0, cooldown = 0; u64 seen = 0; i64 goal = 0; bool loading = false;
+    unsigned epoch = atomic_load(&visibility_epoch);
     for (;;) {
         // Đang tải thì không có khung nào để báo thời gian: báo đều rằng việc đang quá hạn, để máy giữ xung cho những luồng nặng
         for (int i = 0; i < 10; i++) {
             nanosleep(&(struct timespec){ 0, 100000000 }, NULL);
+            if (atomic_load(&metrics_hidden) || epoch != atomic_load(&visibility_epoch)) break;
             if (loading && session && atomic_load(&count) == seen) { pthread_mutex_lock(&ph_mu); ph.actual(session, 2 * goal); pthread_mutex_unlock(&ph_mu); }
+        }
+        if (atomic_load(&metrics_hidden) || epoch != atomic_load(&visibility_epoch)) {
+            if (session) end_hints();
+            epoch = atomic_load(&visibility_epoch);
+            n = had_n = 0;
+            seen = atomic_load(&count);
+            loading = false;
+            continue;
         }
         const u64 f = atomic_load(&count); const bool fresh = f != seen; seen = f; bool heavy = false;
         bool group = opt_on(OPT_SYNC_GROUP);
@@ -128,7 +149,7 @@ static void *hint_main(void *arg) {
         if (k > HOT) memcpy(fallback, now, sizeof fallback);
         loading = !fresh && f && heavy && opt_on(OPT_SYNC_LOAD);
         const bool on = atomic_load(&wanted) && (fresh || loading);
-        if (!on || !k) { if ((!on || group) && session) { pthread_mutex_lock(&ph_mu); ph.close(session); session = NULL; had_n = 0; atomic_store(&hinted, 0); pthread_mutex_unlock(&ph_mu); } continue; }
+        if (!on || !k) { if ((!on || group) && session) { end_hints(); had_n = 0; } continue; }
         qsort(now, (size_t)k, sizeof *now, by_tid);
         const i64 t = atomic_load(&target);
         const bool same = k == had_n && !memcmp(now, had, (size_t)k * sizeof *now);
@@ -162,6 +183,18 @@ int vigil_hinted(void) { return atomic_load(&hinted); }
 
 // ---- mỗi khung ----
 static i32 last_tid;
+void vigil_metrics_background(bool on) {
+    pthread_mutex_lock(&mu);
+    if (atomic_load(&metrics_hidden) != on) {
+        atomic_store(&metrics_hidden, on);
+        atomic_fetch_add(&visibility_epoch, 1);
+        atomic_store(&gpu_ns, 0);
+        get_at = put_at;
+        last_ns = 0;
+        last_tid = 0;
+    }
+    pthread_mutex_unlock(&mu);
+}
 i32 vigil_present_tid(void);
 i32 vigil_present_tid(void) {
     pthread_mutex_lock(&mu);
@@ -173,12 +206,13 @@ static void tick(void) {
     static u64 last_cpu; u64 work_ns = 0; // thời gian CPU của chính luồng trình khung, không tính lúc ngồi chờ
     const u64 t = now_ns(CLOCK_MONOTONIC), cpu = now_ns(CLOCK_THREAD_CPUTIME_ID); const i32 tid = (i32)syscall(SYS_gettid);
     pthread_mutex_lock(&mu);
-    if (last_ns) { gap[put_at++ % RING] = (float)((double)(t - last_ns) / 1e6); if (put_at - get_at > RING) get_at = put_at - RING; }
+    if (atomic_load_explicit(&metrics_hidden, memory_order_relaxed)) { pthread_mutex_unlock(&mu); return; }
+    if (last_ns && t >= last_ns) { gap[put_at++ % RING] = (float)((double)(t - last_ns) / 1e6); if (put_at - get_at > RING) get_at = put_at - RING; }
     last_ns = t;
     if (tid == last_tid) work_ns = cpu - last_cpu;
     last_tid = tid; last_cpu = cpu;
-    pthread_mutex_unlock(&mu);
     atomic_fetch_add(&count, 1);
+    pthread_mutex_unlock(&mu);
     if (work_ns && !pthread_mutex_trylock(&ph_mu)) { if (session) ph.actual(session, (i64)work_ns); pthread_mutex_unlock(&ph_mu); }
 }
 void __wrap_frame_present(void) { __real_frame_present(); atomic_store(&gpu_ns, now_ns(CLOCK_MONOTONIC)); tick(); }

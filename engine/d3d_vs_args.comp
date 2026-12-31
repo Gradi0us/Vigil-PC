@@ -32,4 +32,15 @@ void main(){
     bool indexed=indexCapacity!=0x7fffffffu;
     dst[8]=src[word+(indexed?3u:2u)];
     dst[9]=src[word+(indexed?4u:3u)];
+    // Indexed replay uses an expanded uint32 stream, with the original
+    // offsets already consumed by the compute VS. Preserve words 0..12.
+    dst[13]=valid?n:0u;
+    dst[14]=valid?instances:0u;
+    dst[15]=0u;
+    dst[16]=0u;
+    dst[17]=0u;
+    // The geometry reduction reads the original IB and StartIndexLocation.
+    dst[18]=valid?n:0u;
+    dst[19]=valid?instances:0u;
+    dst[20]=first;
 }

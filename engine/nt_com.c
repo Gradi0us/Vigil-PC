@@ -1085,8 +1085,36 @@ LINK(qi) { u32 hr = link_query(l, P(Guid, 1), P(u64, 2)); return hr == E_NOINTER
 LINK(addref) { return atomic_fetch_add(&l->ref, 1) + 1; }
 LINK(release) { return link_drop(l); }
 LINK(getpath) { if (P(void, 3)) memset(P(void, 3), 0, w ? 592 : 320); if (P(u32, 3)) *P(u32, 3) = l->attr; u64 r = link_out(l, L_PATH, P(void, 1), I32(2), w); return r ? r : l->s[L_PATH] ? S_OK : S_FALSE; }
-LINK(getid) { *P(u64, 1) = 0; return S_FALSE; }
-LINK(setid) { return E_NOTIMPL; }
+// Keep one target for both IShellLink interfaces and IPersistFile. Shell32
+// owns the PIDL format, and each caller gets its own task-allocated copy.
+LINK(getid) {
+    u64 *out = P(u64, 1);
+    if (!out) return E_POINTER;
+    *out = 0;
+    if (!l->s[L_PATH] || !*l->s[L_PATH]) return S_FALSE;
+    u16 *path = task_text(l->s[L_PATH]);
+    if (!path) return E_OUTOFMEMORY;
+    u64 a = (u64)path;
+    *out = guest_call(c, api_address("shell32", "ILCreateFromPathW"), 1, &a);
+    proc_free(path);
+    return *out ? S_OK : E_FAIL;
+}
+LINK(setid) {
+    u16 path[4096];
+    if (!arg(c, 1)) return E_INVALIDARG;
+    u64 a[] = { arg(c, 1), (u64)path, sizeof(path) / sizeof(*path), 0 };
+    if (!guest_call(c, api_address("shell32", "SHGetPathFromIDListEx"), 4, a)) return E_INVALIDARG;
+    size_t size = w2a(path, -1, NULL, 0) + 1;
+    char *target = malloc(size);
+    if (!target) return E_OUTOFMEMORY;
+    w2a(path, -1, target, size);
+    free(l->s[L_PATH]);
+    l->s[L_PATH] = target;
+    l->dirty = true;
+    char h[4096]; struct stat st;
+    l->attr = path_host(target, h, sizeof(h)) && !stat(h, &st) && S_ISDIR(st.st_mode) ? 0x10 : 0x20;
+    return S_OK;
+}
 LINK(getdesc) { return link_out(l, L_DESC, P(void, 1), I32(2), w); }
 LINK(setdesc) { link_put(l, L_DESC, P(void, 1), w); return S_OK; }
 LINK(getdir) { return link_out(l, L_DIR, P(void, 1), I32(2), w); }

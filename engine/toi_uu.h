@@ -267,6 +267,8 @@ int frame_depth(int wanted);                      // số khung được phép b
 i64 frame_next_time(i64 now, i64 period);         // mốc nên trình khung này, theo nhip.deu. period: chu kỳ màn hình nhân interval của game, 0 là game không muốn chờ. Không bao giờ sớm hơn now; bên gọi tự ngủ
 void frame_gpu_name(const char *name);            // tên GPU, để nhạc trưởng nhớ kết quả riêng cho từng máy
 void role_last(void);
+// Android activity lifecycle. The caller is the same, unpinned UI thread on each transition.
+void role_app_background(bool background);
 bool role_presenting(void);
 void role_guest(u32 id);
 void role_dependency(int tid, u32 guest);

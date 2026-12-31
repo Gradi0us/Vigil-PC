@@ -25,7 +25,7 @@ void die(const char *fmt, ...) {
     fputc('\n', stderr);
     va_end(a);
     history_dump("fatal", 127);
-    api_report();
+    api_report(127);
     _exit(127);
 }
 
@@ -170,11 +170,30 @@ static const char *const milestones[]={
     "HttpSendRequestW","HttpSendRequestA","InitializeSecurityContextA","InitializeSecurityContextW",
     "CertGetCertificateChain","CertVerifyCertificateChainPolicy","CreateDXGIFactory","D3D12CreateDevice",
     "vkCreateInstance","vkCreateDevice","CreateProcessW","CreateProcessA","OpenFileMappingW","OpenEventW",
-    "OpenMutexW","GetFileVersionInfoW","RegOpenKeyExW","RegQueryValueExW","LoadLibraryExW"
+    "OpenMutexW","GetFileVersionInfoW","RegOpenKeyExW","RegQueryValueExW","LoadLibraryExW",
+    // Read-only aggregate counters in an explicit QA run. No arguments or
+    // file, storage, certificate or connection details.
+    "VirtualAlloc","VirtualAlloc2","VirtualAllocEx","VirtualFree","NtAllocateVirtualMemory",
+    "CreateFileW","ReadFile","WriteFile","GetFileSizeEx","SetFilePointerEx",
+    "CreateFileMappingA","CreateFileMappingW","MapViewOfFile","MapViewOfFileEx",
+    "UnmapViewOfFile","CreateDirectoryW","GetTempPathW","SHGetKnownFolderPath",
+    "CryptQueryObject","CryptMsgGetParam","CertGetNameStringW","CertFindCertificateInStore",
+    "CertGetIntendedKeyUsage","CertGetEnhancedKeyUsage","CryptMsgClose",
+    // Fixed scheduler labels only. Do not persist handles, targets or arguments.
+    "Sleep","SleepEx","NtDelayExecution","WaitForSingleObject","WaitForSingleObjectEx",
+    "NtWaitForSingleObject","WaitForMultipleObjects","WaitForMultipleObjectsEx",
+    "NtWaitForMultipleObjects","MsgWaitForMultipleObjects","MsgWaitForMultipleObjectsEx",
+    "WSAWaitForMultipleEvents","WaitOnAddress","SleepConditionVariableCS",
+    "SleepConditionVariableSRW","GetQueuedCompletionStatus","GetQueuedCompletionStatusEx",
+    "RegisterWaitForSingleObject","UnregisterWaitEx","SetThreadpoolWait",
+    "CreateThread","CreateEventA","CreateEventW","CreateMutexA","CreateMutexW",
+    "SignalObjectAndWait","WaitForThreadpoolWaitCallbacks","WaitForThreadpoolWorkCallbacks"
 };
 enum { MILESTONES=sizeof milestones/sizeof *milestones };
 _Static_assert(MILESTONES < 255, "milestone index must fit in u8");
 static _Atomic u64 first_call_us[MILESTONES], total_call_us[MILESTONES];
+static _Atomic u64 longest_us[MILESTONES];
+static _Atomic u32 timed_out[MILESTONES], timed_calls[MILESTONES];
 static _Atomic u8 milestone_id[STUB_MAX];
 static _Atomic u32 visits[MILESTONES], done[MILESTONES], pending_calls[MILESTONES], eof_calls[MILESTONES], failed_calls[MILESTONES];
 static unsigned milestone_start(u32 k, u64 entered) {
@@ -200,6 +219,27 @@ static void milestone_end(unsigned i,u32 result,u32 err) {
         else atomic_fetch_add(&failed_calls[i],1);
     }
 }
+// Run only in history mode. Summed times can overlap across workers. Only
+// documented timeout results are counted (FALSE alone is not a timeout).
+static void milestone_time(unsigned i,u64 us,u32 result,u32 error) {
+    atomic_fetch_add_explicit(&total_call_us[i],us,memory_order_relaxed);
+    atomic_fetch_add_explicit(&timed_calls[i],1,memory_order_relaxed);
+    u64 max=atomic_load_explicit(&longest_us[i],memory_order_relaxed);
+    while (us>max && !atomic_compare_exchange_weak_explicit(&longest_us[i],&max,us,
+            memory_order_relaxed,memory_order_relaxed)) {}
+    const char *n=milestones[i];
+    bool timeout=false;
+    if (result==258) { // WAIT_TIMEOUT or STATUS_TIMEOUT
+        timeout=!strncmp(n,"WaitForSingleObject",19) || !strncmp(n,"WaitForMultipleObjects",22) ||
+                !strncmp(n,"MsgWaitForMultipleObjects",25) || !strcmp(n,"WSAWaitForMultipleEvents") ||
+                !strcmp(n,"NtWaitForSingleObject") || !strcmp(n,"NtWaitForMultipleObjects") ||
+                !strcmp(n,"SignalObjectAndWait");
+    } else if (!result) {
+        if (error==1460) timeout=!strcmp(n,"WaitOnAddress") || !strncmp(n,"SleepConditionVariable",22);
+        if (error==258) timeout=!strncmp(n,"GetQueuedCompletionStatus",25);
+    }
+    if (timeout) atomic_fetch_add_explicit(&timed_out[i],1,memory_order_relaxed);
+}
 static void milestone_report(void) {
     for (unsigned i=0;i<MILESTONES;i++) if (atomic_load(&visits[i]))
         fprintf(stderr,"[R1860] api=%s entered=%u returned=%u socket_pending=%u socket_errors=%u recv_zero=%u\n",
@@ -209,6 +249,11 @@ static void milestone_report(void) {
         fprintf(stderr,"[R1876] pid=%d api=%s first_us=%llu total_us=%llu calls=%u returned=%u\n",
             getpid(),milestones[i],(unsigned long long)atomic_load(&first_call_us[i]),
             (unsigned long long)atomic_load(&total_call_us[i]),atomic_load(&visits[i]),atomic_load(&done[i]));
+    for (unsigned i=0;i<MILESTONES;i++) if (atomic_load(&visits[i]))
+        fprintf(stderr,"[R315TIME] api=%s entered=%u returned=%u timed=%u timeouts=%u longest_us=%llu total_us=%llu\n",
+            milestones[i],atomic_load(&visits[i]),atomic_load(&done[i]),atomic_load(&timed_calls[i]),
+            atomic_load(&timed_out[i]),(unsigned long long)atomic_load(&longest_us[i]),
+            (unsigned long long)atomic_load(&total_call_us[i]));
     fprintf(stderr,"[R1860] summary_end\n");
 }
 static void history_outcome(u32 k, u64 result, u32 after, u64 us) {
@@ -237,7 +282,19 @@ static void history_outcome(u32 k, u64 result, u32 after, u64 us) {
         {"kernel32","GetEnvironmentVariableW",LENGTH_API},
         {"kernel32","CreateFileW",HANDLE_API},
         {"kernel32","GetConsoleScreenBufferInfo",BOOL_API},
+        {"kernel32","VirtualAlloc",BOOL_API},
+        {"kernel32","VirtualAlloc2",BOOL_API},
+        {"kernel32","CreateFileMappingW",BOOL_API},
+        {"kernel32","MapViewOfFile",BOOL_API},
+        {"kernel32","MapViewOfFileEx",BOOL_API},
+        {"kernel32","GetFileSizeEx",BOOL_API},
+        {"kernel32","SetFilePointerEx",BOOL_API},
+        {"kernel32","ReadFile",BOOL_API},
+        {"kernel32","WriteFile",BOOL_API},
         {"crypt32","CryptQueryObject",BOOL_API},
+        {"crypt32","CryptMsgGetParam",BOOL_API},
+        {"crypt32","CertFindCertificateInStore",BOOL_API},
+        {"crypt32","CertGetEnhancedKeyUsage",BOOL_API},
         {"ws2_32","connect",SOCKET_API}, {"ws2_32","recv",SOCKET_API},
         {"ws2_32","send",SOCKET_API}, {"ws2_32","getsockopt",SOCKET_API},
         {"advapi32","RegOpenKeyExW",STATUS_API},
@@ -343,6 +400,18 @@ static void history_mark(const char *why, u32 code) {
     fprintf(stderr, "[R182] ms=%lld pid=%d ppid=%d tid=%u role=%s image=%.63s event=%s code=%08x\n",
             (long long)t.tv_sec*1000+t.tv_nsec/1000000, getpid(), getppid(), self ? self->id : 0,
             history_role(), main_module ? main_module->name : "-", why, code);
+    // Aggregate elapsed time on the JIT initialization thread only. No guest
+    // addresses or symbol names. Can be used even when no window was created.
+    if (!strcmp(why,"image") || !strcmp(why,"exit") || !strcmp(why,"terminate")) {
+        u64 freq = atomic_load_explicit(&jit_freq, memory_order_relaxed);
+        if (!freq) return;
+        unsigned long long us[JT_COUNT];
+        for (int i = 0; i < JT_COUNT; ++i)
+            us[i] = (unsigned long long)((double)atomic_load_explicit(&jit_ticks[i],
+                memory_order_relaxed) * 1000000.0 / (double)freq);
+        fprintf(stderr, "[R315JIT] phase=%s build_us=%llu restore_us=%llu clear_us=%llu link_us=%llu\n",
+                why, us[JT_BUILD], us[JT_RESTORE], us[JT_CLEAR], us[JT_LINK]);
+    }
 }
 // Never record guest paths, private variable names, or their values.
 void history_missing(const char *name, u32 error, u32 disposition, const char *reason) {
@@ -450,6 +519,46 @@ void history_graphics(const char *event, u32 code) {
     if (history_enabled && atomic_fetch_add_explicit(&marks,1,memory_order_relaxed)<96)
         history_mark(event,code);
 }
+// Startup diagnostics for Win32 compatibility. Keep only the identities of
+// Vigil's implemented Windows APIs and aggregate counters. No arguments,
+// environment, registry keys, return values or guest pointers are retained.
+// Gate all work on VIGIL_HISTORY=1. Calls on short-lived threads count too.
+typedef struct {
+    _Atomic u32 count, zero, invalid, changed;
+    _Atomic u64 first_us, last_us;
+} StartupCounts;
+static StartupCounts *startup_counts;
+
+static void startup_collect(u32 k, u64 result, u32 before, u32 after, u64 us) {
+    if (!startup_counts) return;
+    StartupCounts *s = &startup_counts[k];
+    if (!atomic_fetch_add_explicit(&s->count,1,memory_order_relaxed))
+        atomic_store_explicit(&s->first_us,us,memory_order_relaxed);
+    atomic_store_explicit(&s->last_us,us,memory_order_relaxed);
+    if (!result) atomic_fetch_add_explicit(&s->zero,1,memory_order_relaxed);
+    if ((u32)result == UINT32_MAX)
+        atomic_fetch_add_explicit(&s->invalid,1,memory_order_relaxed);
+    if (after && after != before)
+        atomic_fetch_add_explicit(&s->changed,1,memory_order_relaxed);
+}
+static void startup_report(void) {
+    if (!startup_counts) return;
+    u32 emitted=0, skipped=0;
+    for (u32 k=0;k<STUB_MAX;++k) {
+        StartupCounts *s = &startup_counts[k];
+        u32 n=atomic_load_explicit(&s->count,memory_order_relaxed);
+        if (!n) continue;
+        if (emitted >= 512) { skipped++; continue; }
+        const char *name=natives[k].name, *dll=natives[k].dll;
+        if (!name || !dll || !*dll || !*name) continue;
+        fprintf(stderr,"[R39API] %.32s.%.64s count=%u zero=%u invalid=%u changed=%u first_us=%llu last_us=%llu\n",
+                dll,name,n,atomic_load(&s->zero),atomic_load(&s->invalid),
+                atomic_load(&s->changed),(unsigned long long)atomic_load(&s->first_us),
+                (unsigned long long)atomic_load(&s->last_us));
+        emitted++;
+    }
+    fprintf(stderr,"[R39API] emitted=%u skipped=%u\n",emitted,skipped);
+}
 void history_start(void) {
     const char *flag = getenv("VIGIL_HISTORY");
     qa_dispatch_only = flag && !strcmp(flag,"dispatch");
@@ -460,6 +569,7 @@ void history_start(void) {
         fprintf(stderr,"[R19] history unavailable\n");
         return;
     }
+    startup_counts=calloc(STUB_MAX,sizeof(*startup_counts));
     history_mark("start",0);
     fprintf(stderr,"[R19] history_pid=%d ring=%u bytes=%zu max_rings=%u\n",
             getpid(),(unsigned)HISTORY_SIZE,sizeof(ApiHistory),(unsigned)HISTORY_LIMIT);
@@ -471,6 +581,7 @@ void history_dump(const char *why, u32 code) {
         milestone_report();
         history_first_dump();
         history_group_dump();
+        startup_report();
     }
     if (!code) return;
     fprintf(stderr,"[R19] history_pid=%d live=%u skipped=%u\n",getpid(),
@@ -566,15 +677,16 @@ void native_call(Cpu *c, u32 k) {
     bool capture_first = history_enabled;
     unsigned mark = capture_first ? milestone_start(k,step ? step->entered_us : 0) : MILESTONES;
     u32 before = (audit || capture_first) ? get_err(c) : 0;
+    if (audit) api_enter(natives[k].name);
     u64 v = fl_detail() ? fl_api(c, natives[k].fn, native_group(k)) : natives[k].fn(c); // rip vẫn ở cửa API trong lúc này: phần ngoại lệ dựa vào đó
     if (mark < MILESTONES) milestone_end(mark,(u32)v,get_err(c));
     if (step && step->seq == seq) {
         u64 now = history_us();
         u64 elapsed = now >= step->entered_us ? now-step->entered_us : 0;
-        if (mark < MILESTONES)
-            atomic_fetch_add_explicit(&total_call_us[mark],elapsed,memory_order_relaxed);
+        if (mark < MILESTONES) milestone_time(mark,elapsed,(u32)v,get_err(c));
         step->elapsed_us = elapsed > UINT32_MAX ? UINT32_MAX : (u32)elapsed;
         step->error = get_err(c);
+        startup_collect(k,v,before,step->error,step->entered_us);
         // Classify the return value, not success: individual APIs differ.
         step->result = !v ? 'Z' : v == ~0ull ? 'M' : 'V';
     }

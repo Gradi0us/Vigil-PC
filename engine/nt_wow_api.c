@@ -1,6 +1,8 @@
 // Những hàm phải viết riêng cho mã 32 bit: hoặc bố cục khác hẳn bản 64 bit, hoặc liên quan tới module và ngoại lệ 32 bit.
 #include "nt_wow.h"
+#include "nt_obj.h"
 #include "nt_thieu.h"
+#include "pe_loader_args.h"
 #define set_err(c, e) api_set_error((c), (e))
 #include <strings.h>
 #include <unistd.h>
@@ -163,36 +165,69 @@ static char *name_arg(u32 at, bool w) {
     if (s) w2a(PTR(u16, at), -1, s, n + 1);
     return s;
 }
-static u64 lib(Cpu *c, u32 at, bool w) {
+static u64 lib(Cpu *c, u32 at, bool w, u32 flags) {
     if (!at) { set_err(c, 87); return 0; }
-    char *s = name_arg(at, w); u32 e, h = s ? wow_library(s, &e) : (e = 8, 0u);
+    char *s = name_arg(at, w);
+    if (!s) { set_err(c, 8); return 0; }
+    for (size_t n = strlen(s); n && s[n - 1] == ' ';) s[--n] = 0;
+    if (!*s || ((flags & 0x100) && !pe_full_dll_name(s) && strpbrk(s, "\\/:"))) {
+        free(s); set_err(c, 87); return 0;
+    }
+    u32 e, h = wow_library_flags(s, flags, &e);
     if (s && strlen(s)>=11 && !strcasecmp(s+strlen(s)-11,"cabinet.dll") && getenv("VIGIL_HISTORY"))
         fprintf(stderr,"[CAB27] load=%d error=%u\n",!!h,h?0:e);
     free(s);
     if (!h) set_err(c, e ? e : 126);
     return h;
 }
-S(LoadLibraryA) { RET(lib(c, a[0], false)); }
-S(LoadLibraryW) { RET(lib(c, a[0], true)); }
+S(LoadLibraryA) { RET(lib(c, a[0], false, 0)); }
+S(LoadLibraryW) { RET(lib(c, a[0], true, 0)); }
+static bool lib_ex(Cpu *c, u32 *a, bool wide, u64 *out) {
+    if (!pe_valid_load_args(a[1], a[2]) || ((a[2] & 8) && (a[2] & 0x1f00))) {
+        set_err(c, 87); RET(0);
+    }
+    RET(lib(c, a[0], wide, a[2]));
+}
+S(LoadLibraryExA) { return lib_ex(c, a, false, out); }
+S(LoadLibraryExW) { return lib_ex(c, a, true, out); }
 static bool handle_of(Cpu *c, u32 at, bool w, u64 *out) {
     if (!at) RET(wow_modules->base);
-    char *s = name_arg(at, w); Mod32 *m = s ? wow_module_named(s) : NULL; Module *b = s && !m ? module_find(s) : NULL;
+    char *s = name_arg(at, w);
+    if (!s) { set_err(c, 8); RET(0); }
+    u32 h = wow_module_query(s, 0, 2);
+    Module *b = h ? NULL : module_find(s);
     free(s);
-    if (!m && !b) set_err(c, 126);
-    RET(m ? m->base : b ? (u32)b->base : 0);
+    if (!h && !b) set_err(c, 126);
+    RET(h ? h : b ? (u32)b->base : 0);
 }
 S(GetModuleHandleA) { return handle_of(c, a[0], false, out); }
 S(GetModuleHandleW) { return handle_of(c, a[0], true, out); }
 static bool handle_ex(Cpu *c, u32 *a, bool w, u64 *out) {
     u64 h = 0;
-    if (a[0] & 4) { Mod32 *m = wow_module_at(a[1]); Module *b = m ? NULL : module_at(a[1]); h = m ? m->base : b ? b->base : 0; if (!h) set_err(c, 126); }
-    else handle_of(c, a[1], w, &h);
+    if (!a[2] || !pe_valid_module_query(a[0], a[1])) {
+        if (a[2]) *PTR(u32, a[2]) = 0;
+        set_err(c, 87); RET(0);
+    }
+    bool by_address = (a[0] & 4) != 0;
+    char *name = !by_address && a[1] ? name_arg(a[1], w) : NULL;
+    if (!by_address && a[1] && !name) {
+        *PTR(u32, a[2]) = 0;
+        set_err(c, 8); RET(0);
+    }
+    h = wow_module_query(name, a[1], a[0]);
+    if (!h) {
+        Module *b = by_address ? module_at(a[1]) : name ? module_find(name) : NULL;
+        if (b) h = b->base;
+        else set_err(c, 126);
+    }
+    free(name);
     *PTR(u32, a[2]) = (u32)h;
     RET(h != 0);
 }
 S(GetModuleHandleExA) { return handle_ex(c, a, false, out); }
 S(GetModuleHandleExW) { return handle_ex(c, a, true, out); }
 static bool file_name(Cpu *c, u32 *a, bool w, u64 *out) {
+    if ((a[0] & 3) && wow_resource_handle(a[0])) { set_err(c, 126); RET(0); }
     Mod32 *m = a[0] ? wow_module_at(a[0]) : wow_modules;
     if (!m) return false;
     if (!a[2]) { set_err(c, 122); RET(0); }
@@ -200,11 +235,13 @@ static bool file_name(Cpu *c, u32 *a, bool w, u64 *out) {
     if (w) { u16 *t = low_wide(m->path); n = wlen(t); size_t k = n < a[2] ? n : a[2] - 1; memcpy(PTR(u16, a[1]), t, 2 * k); PTR(u16, a[1])[k] = 0; wow_free(t); }
     else { n = strlen(m->path); size_t k = n < a[2] ? n : a[2] - 1; memcpy(PTR(char, a[1]), m->path, k); PTR(char, a[1])[k] = 0; }
     if (n >= a[2]) { set_err(c, 122); n = a[2]; }
+    else set_err(c, 0);
     RET(n);
 }
 S(GetModuleFileNameA) { return file_name(c, a, false, out); }
 S(GetModuleFileNameW) { return file_name(c, a, true, out); }
 S(GetProcAddress) {
+    if ((a[0] & 3) && wow_resource_handle(a[0])) { set_err(c, 126); RET(0); }
     u32 at = wow_proc(a[0] ? a[0] : wow_modules->base, a[1] >> 16 ? PTR(char, a[1]) : NULL, a[1]);
     if (getenv("VIGIL_HISTORY") && a[0]) {
         Module *owner=module_at(a[0]);
@@ -212,20 +249,21 @@ S(GetProcAddress) {
             fprintf(stderr,"[CAB27] proc=%.40s ordinal=%u found=%d\n",a[1]>>16?PTR(char,a[1]):"-",a[1]>>16?0:a[1],!!at);
     }
     if (!at) {
+        u32 error = a[1] >> 16 ? 127 : 182;
         if (opt_on(OPT_MISSING) || opt_on(OPT_API_ERRORS)) {
             u32 h = a[0] ? a[0] : wow_modules->base;
             Mod32 *m = wow_module_at(h), *caller = wow_module_at(a[-1]);
             Module *b = m ? NULL : module_at(h), from = {0};
             if (caller) memcpy(from.name, caller->name, sizeof from.name);
-            if ((m || b) && opt_on(OPT_API_ERRORS)) api_absent(m ? m->name : b->name, a[1] >> 16 ? PTR(char,a[1]) : NULL, (u16)a[1], 127);
+            if ((m || b) && opt_on(OPT_API_ERRORS)) api_absent(m ? m->name : b->name, a[1] >> 16 ? PTR(char,a[1]) : NULL, (u16)a[1], error);
             if ((m || b) && opt_on(OPT_MISSING)) missing_symbol("GetProcAddress", m ? m->name : b->name,
                 a[1] >> 16 ? PTR(char,a[1]) : NULL, (u16)a[1], caller ? &from : NULL);
         }
-        set_err(c, 127);
+        set_err(c, error);
     }
     RET(at);
 }
-S(FreeLibrary) { if (wow_module_at(a[0])) { if (wow_unload(c, a[0])) RET(1); set_err(c, 126); RET(0); } return false; }
+S(FreeLibrary) { if (wow_resource_handle(a[0])) { if (wow_unload(c, a[0])) RET(1); set_err(c, 126); RET(0); } return false; }
 S(DisableThreadLibraryCalls) { RET(1); }
 
 // ---- hàm chỉ có ở bản 32 bit của kernel32, ntdll: ở x64 chúng là lệnh máy ----
@@ -386,8 +424,12 @@ extern u64 nt_format_message(Cpu *c, bool w, const u32 *a);
 S(FormatMessageA) { RET(nt_format_message(c, false, a)); }
 S(FormatMessageW) { RET(nt_format_message(c, true, a)); }
 
+S(RegisterWaitForSingleObject) {
+    RET(nt_register_wait(c, PTR(void,a[0]), wow_ptr64(a[1]), a[2], wow_ptr64(a[3]), a[4], a[5], wow_ptr32));
+}
 const WowSpecial wow_specials[] = {
 #define A(n, b) { #n, b, s_##n },
+    A(RegisterWaitForSingleObject,24)
     { "__p__acmdln", -1, s_p_acmdln }, { "__p__wcmdln", -1, s_p_wcmdln }, { "__p__pgmptr", -1, s_p_pgmptr }, { "__p__wpgmptr", -1, s_p_wpgmptr }, { "__p___argc", -1, s_p_argc }, { "__p___argv", -1, s_p_argv }, { "__p___wargv", -1, s_p_wargv },
     { "__p__environ", -1, s_p_environ }, { "__p__wenviron", -1, s_p_wenviron }, { "__p___initenv", -1, s_p_initenv }, { "__p___winitenv", -1, s_p_winitenv }, { "__p__fmode", -1, s_p_fmode }, { "__p__commode", -1, s_p_commode },
     { "__pctype_func", -1, s_pctype_table }, { "__pwctype_func", -1, s_pwctype_table },
@@ -397,7 +439,7 @@ const WowSpecial wow_specials[] = {
     { "_initterm", -1, s_initterm }, { "_initterm_e", -1, s_initterm_e }, { "__dllonexit", -1, s_dllonexit }, { "qsort", -1, s_qsort }, { "bsearch", -1, s_bsearch }, { "_lfind", -1, s_lfind }, { "_lsearch", -1, s_lsearch },
     A(isupper, -1) A(islower, -1) A(isdigit, -1) A(isalpha, -1) A(isalnum, -1) A(isxdigit, -1) A(isspace, -1) A(tolower, -1) A(toupper, -1) A(abs, -1) { "labs", -1, s_abs }, { "_abs64", -1, s_llabs }, { "llabs", -1, s_llabs }, { "_ftol", -1, s_ftol }, { "_ftol2", -1, s_ftol }, { "_ftol2_sse", -1, s_ftol },
     A(FormatMessageA, 28) A(FormatMessageW, 28)
-    A(LoadLibraryA, 4) A(LoadLibraryW, 4) { "LoadLibraryExA", 12, s_LoadLibraryA }, { "LoadLibraryExW", 12, s_LoadLibraryW }, A(GetModuleHandleA, 4) A(GetModuleHandleW, 4) A(GetModuleHandleExA, 12) A(GetModuleHandleExW, 12)
+    A(LoadLibraryA, 4) A(LoadLibraryW, 4) A(LoadLibraryExA, 12) A(LoadLibraryExW, 12) A(GetModuleHandleA, 4) A(GetModuleHandleW, 4) A(GetModuleHandleExA, 12) A(GetModuleHandleExW, 12)
     A(GetModuleFileNameA, 12) A(GetModuleFileNameW, 12) A(GetProcAddress, 8) { "GetProcAddressForCaller", 12, s_GetProcAddress }, A(FreeLibrary, 4) A(DisableThreadLibraryCalls, 4)
     A(InterlockedIncrement, 4) A(InterlockedDecrement, 4) A(InterlockedExchange, 8) A(InterlockedExchangeAdd, 8) A(InterlockedCompareExchange, 12) A(InterlockedCompareExchange64, 20)
     A(_allmul, 16) A(_alldiv, 16) A(_allrem, 16) A(_aulldiv, 16) A(_aullrem, 16) A(_allshl, 0) A(_allshr, 0) A(_aullshr, 0)

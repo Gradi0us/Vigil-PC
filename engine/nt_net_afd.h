@@ -37,6 +37,7 @@ static u32 afd_state(Sock *s) { // đang giữ s->mu: các sự kiện AFD đang
     if (atomic_load(&s->closed)) return AFD_LOCAL_CLOSE;
     if (s->connecting) { int e = connect_poll(s); if (e == AGAIN) return 0; if (e) { atomic_store(&s->so_err, (u32)e); return AFD_CONNECT_FAIL; } }
     if (s->failed) return AFD_CONNECT_FAIL;
+    if (atomic_load(&s->tcp_reset)) return AFD_ABORT;
     if (idle(s)) return 0;
     struct pollfd p = { s->fd, POLLIN | POLLOUT | POLLPRI | POLLRDHUP, 0 }; u32 r = 0;
     if (poll(&p, 1, 0) <= 0) return 0;
@@ -45,7 +46,11 @@ static u32 afd_state(Sock *s) { // đang giữ s->mu: các sự kiện AFD đang
     if (p.revents & POLLPRI) r |= AFD_OOB;
     if (p.revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP)) {
         char b; ssize_t k = recv(s->fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
-        if (k > 0) r |= AFD_RECV; else if (k < 0 && errno != EAGAIN && errno != EINTR) { atomic_store(&s->so_err, wsa_error(errno)); return r | AFD_ABORT; }
+        if (k > 0) r |= AFD_RECV;
+        else if (k < 0 && errno != EAGAIN && errno != EINTR) {
+            if (!remember_reset(s, errno)) atomic_store(&s->so_err, wsa_error(errno));
+            return r | AFD_ABORT;
+        }
         if (!k || p.revents & POLLRDHUP) r |= AFD_DISCONNECT;
     }
     if (p.revents & POLLOUT && !(s->shut & 2)) r |= AFD_SEND;

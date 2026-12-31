@@ -22,13 +22,20 @@ internal object TempStorage {
     fun preferExternal(mode: String, local: Long, remote: Long): Boolean =
         remote >= 5 * GIB && (mode == "external" || (mode == "auto" && local < 15 * GIB && remote > local))
 
-    private fun removable(c: Context) = runCatching {
-        c.externalCacheDirs.filterNotNull().filter {
-            Environment.isExternalStorageRemovable(it) &&
-                Environment.getExternalStorageState(it) == Environment.MEDIA_MOUNTED &&
-                it.path.startsWith("/storage/") && it.canonicalFile == it
-        }.sortedByDescending { it.usableSpace }
-    }.getOrDefault(emptyList())
+    // A drive can disappear while Android is enumerating the other volumes.
+    internal fun rankedCaches(caches: Array<out File?>, spaceIfMounted: (File) -> Long?) =
+        caches.filterNotNull().mapNotNull { cache ->
+            runCatching { spaceIfMounted(cache) }.getOrNull()?.let { cache to it }
+        }.sortedByDescending { it.second }.map { it.first }
+
+    private fun removable(c: Context) = rankedCaches(
+        runCatching { c.externalCacheDirs }.getOrNull().orEmpty()
+    ) { cache ->
+        if (Environment.isExternalStorageRemovable(cache) &&
+            Environment.getExternalStorageState(cache) == Environment.MEDIA_MOUNTED &&
+            cache.path.startsWith("/storage/") && cache.canonicalFile == cache
+        ) cache.usableSpace else null
+    }
 
     // Chỉ đổi TMP/TEMP của Windows, không chuyển dữ liệu, thư viện hay cache gốc của Android.
     fun configure(c: Context, env: MutableMap<String,String>, mode: String) {
@@ -37,9 +44,9 @@ internal object TempStorage {
         val local = c.filesDir.usableSpace
         if (mode == "auto" && local >= 15 * GIB) return
         for (cache in removable(c)) {
-            if (!preferExternal(mode, local, cache.usableSpace)) continue
             val dir = File(cache, NAME)
             val ready = runCatching {
+                if (!preferExternal(mode, local, cache.usableSpace)) return@runCatching false
                 if (!(dir.isDirectory || dir.mkdirs()) || dir.canonicalFile != dir) return@runCatching false
                 val probe = File.createTempFile("vg-", ".probe", dir)
                 try {

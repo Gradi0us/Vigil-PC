@@ -78,8 +78,8 @@ android {
         applicationId = "com.vigil.engine"        // tên riêng: cài song song, không đụng app Vigil PC
         minSdk = 29                               // dưới Android 10, mỗi biến __thread là một lời gọi hàm có thể cấp bộ nhớ, không dùng được trong signal handler
         targetSdk = (providers.gradleProperty("vigilTarget").orNull ?: "34").toInt() // 34: từ 35 máy ép tràn viền mọi màn hình, chưa cần cho bản cài tay
-        versionCode = 674
-        versionName = "R31.4.17-preview"
+        versionCode = 675
+        versionName = "R31.5.0-preview"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { targets += listOf("vigilengine", "vigilrun", "vigil-probe", "vigilnpu"); arguments += "-DANDROID_STL=none" } }
     }
@@ -110,7 +110,7 @@ android {
 
 androidComponents.onVariants(androidComponents.selector().withName("pcRelease")) {
     it.androidResources.ignoreAssetsPatterns.add("tu-kiem")
-    it.packaging.jniLibs.excludes.addAll(listOf("**/libvigilnpu.so", "**/libvigilprobe.so"))
+    it.packaging.jniLibs.excludes.add("**/libvigilprobe.so")
 }
 
 val abi = "aarch64-linux-android"
@@ -158,7 +158,7 @@ tasks.matching { it.name.matches(Regex("assemble(Engine|Pc)(Debug|Release)")) }.
     doLast {
         apks.get().asFile.walk().filter { it.extension == "apk" }.forEach { apk ->
             ZipFile(apk).use { z ->
-                for (n in listOf("libvigilpc.so", "libvigilengine.so", "libvigilrun.so", "libvigilprobe.so", "libvigilnpu.so")) if (!(apk.name.startsWith("app-pc-release") && n in listOf("libvigilnpu.so", "libvigilprobe.so")) && z.getEntry("lib/arm64-v8a/$n") == null) logger.warn("CẢNH BÁO: ${apk.name} thiếu $n, xem mục Lỗi hay gặp trong docs/CHAY-TREN-DIEN-THOAI.md")
+                for (n in listOf("libvigilpc.so", "libvigilengine.so", "libvigilrun.so", "libvigilprobe.so", "libvigilnpu.so")) if (!(apk.name.startsWith("app-pc-release") && n == "libvigilprobe.so") && z.getEntry("lib/arm64-v8a/$n") == null) logger.warn("CẢNH BÁO: ${apk.name} thiếu $n, xem mục Lỗi hay gặp trong docs/CHAY-TREN-DIEN-THOAI.md")
             }
         }
     }

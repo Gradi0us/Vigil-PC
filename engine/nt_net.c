@@ -214,7 +214,7 @@ struct Sock {
     pthread_mutex_t mu;
     int fd, af, type, proto;          // af theo Linux
     bool nonblock, listening, connecting, connected, failed, reuse, exclusive, quiet_refused, in_epoll;
-    _Atomic bool bound, closed;
+    _Atomic bool bound, closed, tcp_reset;
     _Atomic int blockers, refused;    // refused: lỗi ICMP đã gặp lúc gửi, để dành cho lượt nhận kế
     _Atomic u32 so_err;
     u8 shut, notify;
@@ -390,6 +390,28 @@ static bool pop_icmp(int fd) { // lấy một lỗi ICMP ra khỏi hàng, nếu 
 }
 static u32 pending_error(Sock *s) { return atomic_exchange(&s->so_err, 0); }
 
+// Linux consumes ECONNRESET even on MSG_PEEK / SO_ERROR. Windows keeps
+// reporting WSAECONNRESET on data I/O after FD_CLOSE (client_gsloop).
+// Preserve the separate one-shot error for failed connects and datagrams.
+static bool remember_reset(Sock *s, int e) {
+    if (e != ECONNRESET || !s->connected || s->type != SOCK_STREAM || s->af == AF_UNIX) return false;
+    atomic_store(&s->tcp_reset, true);
+    return true;
+}
+static u32 stream_error(Sock *s) {
+    return atomic_load(&s->tcp_reset) ? WSAECONNRESET : pending_error(s);
+}
+static u32 reset_notice(Sock *s) {
+    // Local Windows TCP reports WSAECONNABORTED in the event, even
+    // though recv returns WSAECONNRESET. Keep remote resets distinct.
+    Addr a;
+    socklen_t len = sizeof a;
+    if (!getsockname(s->fd, &a.sa, &len) &&
+        ((a.sa.sa_family == AF_INET && (ntohl(a.in.sin_addr.s_addr) >> 24) == 127) ||
+         (a.sa.sa_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&a.in6.sin6_addr)))) return WSAECONNABORTED;
+    return WSAECONNRESET;
+}
+
 // Bộ dịch có thể đang khóa ghi trang để canh mã tự sửa, khi đó nhân trả EFAULT và gói UDP thì mất luôn. Ghi thử trước để mở trang
 static void touch(const struct iovec *v, int n) {
     for (int i = 0; i < n; i++) if (v[i].iov_len) {
@@ -400,7 +422,7 @@ static void touch(const struct iovec *v, int n) {
 static int recv_try(Sock *s, struct msghdr *m, int flags, size_t *got) {
     *got = 0;
     if (s->shut & 1) return WSAESHUTDOWN;
-    if (s->type == SOCK_STREAM) { u32 e = pending_error(s); if (e) return (int)e; }
+    if (s->type == SOCK_STREAM) { u32 e = stream_error(s); if (e) return (int)e; }
     else if (atomic_load(&s->refused)) { atomic_store(&s->refused, 0); return WSAECONNRESET; }
     if (s->type != SOCK_STREAM) touch(m->msg_iov, (int)m->msg_iovlen);
     for (int tries = 0;;) {
@@ -417,13 +439,14 @@ static int recv_try(Sock *s, struct msghdr *m, int flags, size_t *got) {
             return WSAECONNRESET;
         }
         if (e == EINVAL && flags & MSG_OOB) return WSAEINVAL;
+        remember_reset(s, e);
         return (int)wsa_error(e);
     }
 }
 static int send_try(Sock *s, struct msghdr *m, int flags, size_t *sent) {
     *sent = 0;
     if (s->shut & 2) return WSAESHUTDOWN;
-    if (s->type == SOCK_STREAM) { u32 e = pending_error(s); if (e) return (int)e; }
+    if (s->type == SOCK_STREAM) { u32 e = stream_error(s); if (e) return (int)e; }
     for (int tries = 0;;) {
         ssize_t r = sendmsg(s->fd, m, flags | MSG_DONTWAIT | MSG_NOSIGNAL);
         if (r >= 0) { net_io(s, "send", r); *sent = (size_t)r; return 0; }
@@ -432,6 +455,7 @@ static int send_try(Sock *s, struct msghdr *m, int flags, size_t *sent) {
         if (e == EAGAIN) return AGAIN;
         if (s->type != SOCK_STREAM && e == ECONNREFUSED && tries++ < 16) { pop_icmp(s->fd); if (!s->quiet_refused) atomic_store(&s->refused, 1); continue; } // lỗi của gói trước, không phải của gói này
         if (e == EPIPE && !s->connected) return WSAENOTCONN;
+        remember_reset(s, e);
         return (int)wsa_error(e);
     }
 }
@@ -539,10 +563,16 @@ static int op_send_all(Sock *s, Op *o) {
     return 0;
 }
 static void cmsg_out(const struct msghdr *m, WsaBuf *w);
-// A consuming TCP receive retires the recorded FD_READ, not the event handle.
-// With the socket lock held, net_events will record it again for unread data.
-static void retire_read(Sock *s, int flags, size_t bytes) {
-    if (bytes && s->event && s->type == SOCK_STREAM && !(flags & (MSG_PEEK | MSG_OOB))) {
+// An empty or truncated UDP datagram also leaves the queue on a consuming read.
+static bool consumed_read(Sock *s, int flags, size_t bytes, int error) {
+    if (flags & (MSG_PEEK | MSG_OOB)) return false;
+    if (s->type == SOCK_DGRAM) return !error || error == WSAEMSGSIZE;
+    return s->type == SOCK_STREAM && bytes;
+}
+// Keep the event signalled until enumeration. With s->mu held, net_events
+// will record FD_READ again if more data is waiting.
+static void retire_read(Sock *s) {
+    if (s->event) {
         s->pending &= ~FD_READ_;
         s->posted &= ~FD_READ_;
     }
@@ -553,7 +583,7 @@ static int op_recv(Sock *s, Op *o) {
     if (o->control) m.msg_control = ctl, m.msg_controllen = sizeof ctl;
     int e = recv_try(s, &m, o->flags, &k);
     if (e == AGAIN) return e;
-    retire_read(s, o->flags, k);
+    if (consumed_read(s, o->flags, k, e)) retire_read(s);
     o->got += k;
     if (o->control) cmsg_out(&m, (WsaBuf *)o->control);
     if (o->from && m.msg_namelen && (!e || e == WSAEMSGSIZE)) { i32 *fl = (i32 *)o->fromlen; int real = addr_out(&a, m.msg_namelen, (void *)o->from, fl ? *fl : 0); if (fl) *fl = real; }
@@ -616,6 +646,9 @@ static int op_step(Sock *s, Op *o) {
         pthread_mutex_lock(&p->mu);
         dup3(fd, p->fd, O_CLOEXEC); close(fd); // thay ruột của ổ đã tạo sẵn; đăng ký epoll cũ tự mất theo fd cũ
         p->in_epoll = false; p->bound = p->connected = true; p->since = now_ns();
+        atomic_store(&p->tcp_reset, false);
+        p->posted = FD_CONNECT_; // An accepted socket never completed an outbound connect.
+        p->pending = 0;
         put_accept_addrs(o, p, (u8 *)o->from);
         if (!o->iov->iov_len) { pthread_mutex_unlock(&p->mu); return 0; }
         o->kind = OP_ACCEPT_DATA; o->from = 0; o->peer = NULL; // còn phải chờ dữ liệu đầu: từ đây là một lượt đọc của ổ mới
@@ -748,19 +781,26 @@ static void net_events(Sock *s) { // đang giữ s->mu
         char b; ssize_t r = recv(s->fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
         if (r > 0) raise_event(s, FD_READ_, 0);
         else if (!r) gone = true;
-        else if (errno != EAGAIN && errno != EINTR) { gone = true; why = wsa_error(errno); atomic_store(&s->so_err, why); }
+        else if (errno != EAGAIN && errno != EINTR) {
+            gone = true;
+            if (!remember_reset(s, errno)) { why = wsa_error(errno); atomic_store(&s->so_err, why); }
+        }
+    }
+    if (atomic_load(&s->tcp_reset)) {
+        if ((s->mask & FD_CLOSE_) && !(s->posted & FD_CLOSE_)) raise_event(s, FD_CLOSE_, reset_notice(s));
+        return;
     }
     if (gone) raise_event(s, FD_CLOSE_, why);
     else if (p.revents & POLLOUT && !(s->shut & 2)) raise_event(s, FD_WRITE_, 0);
 }
-static void rearm_after_io(Sock *s, int bit, int flags, size_t received) {
+static void rearm_after_io(Sock *s, int bit, bool consumed) {
     if (!s->mask) return;
     pthread_mutex_lock(&s->mu);
-    if (received) retire_read(s, flags, received);
+    if (consumed) retire_read(s);
     if (s->trace_id) net_delivery(s->trace_id, "rearm", (unsigned)bit);
     s->posted &= ~bit; net_events(s); pthread_mutex_unlock(&s->mu);
 }
-static void rearm(Sock *s, int bit) { rearm_after_io(s, bit, 0, 0); }
+static void rearm(Sock *s, int bit) { rearm_after_io(s, bit, false); }
 
 // ---- chờ kiểu chặn ----
 static u32 block_on(Sock *s, short ev, i64 deadline) { // 0: thử lại được
@@ -817,7 +857,7 @@ static u32 do_recv(Sock *s, struct msghdr *m, int flags, size_t *got) { // đủ
         if (flags & MSG_PEEK) net_delivery(s->trace_id, "peek", (unsigned)sum);
         net_delivery(s->trace_id, e ? "recv_error" : "recv", e ? (unsigned)e : (unsigned)sum);
     }
-    rearm_after_io(s, flags & MSG_OOB ? FD_OOB_ : FD_READ_, flags, sum);
+    rearm_after_io(s, flags & MSG_OOB ? FD_OOB_ : FD_READ_, consumed_read(s, flags, sum, e));
     return (u32)e;
 }
 static u32 do_send(Sock *s, struct iovec *v, int n, int flags, Addr *to, socklen_t tolen, size_t *sent) {
@@ -897,6 +937,12 @@ F(WSASocketW) { // WSAPROTOCOL_INFO: họ, kiểu, giao thức nằm cùng chỗ
     }
     return open_socket(c, v[0], v[1], v[2]);
 }
+// Classic Winsock calls clear the previous would-block error on success.
+static u64 sync_socket_result(Cpu *c, u32 error, u64 value) {
+    if (error) return wfail(c, error);
+    set_err(c, 0);
+    return value;
+}
 F(closesocket) {
     u64 h = arg(c, 0); Sock *s = sock_get(c, h);
     if (!s) return ERR32;
@@ -907,7 +953,7 @@ F(closesocket) {
     if (atomic_load(&s->blockers)) shutdown(s->fd, SHUT_RDWR); // có luồng đang chờ trên fd này: đánh thức
     bool ok = handle_close(h);
     obj_put(&s->o);
-    return ok ? 0 : wfail(c, WSAENOTSOCK);
+    return sync_socket_result(c, ok ? 0 : WSAENOTSOCK, 0);
 }
 F(shutdown) {
     Sock *s = sock_get(c, arg(c, 0)); int how = I32(1); u32 e = 0;
@@ -921,7 +967,7 @@ F(shutdown) {
         else { pthread_mutex_lock(&s->mu); s->shut |= how == 2 ? 3 : (u8)(how + 1); pthread_mutex_unlock(&s->mu); }
     }
     obj_put(&s->o);
-    return e ? wfail(c, e) : 0;
+    return sync_socket_result(c, e, 0);
 }
 
 static bool port_taken(Sock *me, const Addr *a) { // cổng đang có socket khác của tiến trình giữ, hay chỉ còn TIME_WAIT
@@ -1038,12 +1084,6 @@ static u64 do_connect(Cpu *c) {
 F(connect) { return do_connect(c); }
 
 // ---- gửi, nhận ----
-// Classic Winsock calls clear the previous would-block error on success.
-static u64 sync_socket_result(Cpu *c, u32 error, u64 value) {
-    if (error) return wfail(c, error);
-    set_err(c, 0);
-    return value;
-}
 static u64 send_result(Cpu *c, Sock *s, u32 e, u64 n) { obj_put(&s->o); return e ? wfail(c, e) : n; }
 static u64 send_simple(Cpu *c, u64 to, int tolen) {
     Sock *s = sock_get(c, arg(c, 0)); struct iovec v = { P(void, 1), U32(2) }; int f; Addr a; socklen_t n = 0; size_t k = 0;
@@ -1257,7 +1297,9 @@ F(ConnectEx) { // (s, địa chỉ, cỡ, dữ liệu gửi kèm, cỡ, *bytes, 
 static void renew(Sock *s) { // TF_REUSE_SOCKET: ổ trở lại như mới
     int fd = raw_socket(s->af, s->type, s->proto);
     if (fd < 0) return;
-    pthread_mutex_lock(&s->mu); dup3(fd, s->fd, O_CLOEXEC); s->in_epoll = false; s->bound = s->connected = s->connecting = s->failed = false; s->shut = 0; s->posted = 0; pthread_mutex_unlock(&s->mu);
+    pthread_mutex_lock(&s->mu); dup3(fd, s->fd, O_CLOEXEC); s->in_epoll = false; s->bound = s->connected = s->connecting = s->failed = false; s->shut = 0; s->posted = s->pending = 0;
+    atomic_store(&s->tcp_reset, false);
+    pthread_mutex_unlock(&s->mu);
     close(fd);
 }
 F(DisconnectEx) { // (s, ov, cờ, 0)
@@ -1399,7 +1441,7 @@ static u32 get_option(Sock *s, int level, int name, u8 *p, i32 *plen) {
             if (!v) {
                 int err = read_socket_error(s->fd, &v);
                 if (err) return wsa_error(err);
-                v = (int)wsa_error(v);
+                v = remember_reset(s, v) ? 0 : (int)wsa_error(v);
             }
             goto out;
         case 0x1008: v = s->type; goto out;
@@ -1466,6 +1508,7 @@ static u32 ext_function(const Guid *g, u64 *out) {
 }
 static int list_interfaces(u8 *out, int cap); // SIO_GET_INTERFACE_LIST
 static u32 local_addresses(int af, Addr *out, u32 max);
+#include "nt_net_sort.inc"
 F(WSAIoctl) { // (s, mã, vào, cỡ, ra, cỡ, *bytes, ov, fn)
     Sock *s = sock_get(c, arg(c, 0)); u32 cmd = U32(1), in = U32(3), cap = U32(5), *bytes = P(u32, 6), n = 0, e = 0; const u8 *ib = P(u8, 2); u8 *ob = P(u8, 4); u64 ov = arg(c, 7);
     if (!s) return ERR32;
@@ -1485,6 +1528,9 @@ F(WSAIoctl) { // (s, mã, vào, cỡ, ra, cỡ, *bytes, ov, fn)
     }
     case 0x9800000C: case 0x9800000F: // SIO_UDP_CONNRESET, SIO_UDP_NETRESET
         if (s->type != SOCK_DGRAM) e = WSAEOPNOTSUPP; else if (in < 1) e = WSAEFAULT; else if (cmd == 0x9800000C) { int on = *ib != 0; s->quiet_refused = !on; if (s->af == AF_INET) setsockopt(s->fd, IPPROTO_IP, IP_RECVERR, &on, sizeof on); else setsockopt(s->fd, IPPROTO_IPV6, IPV6_RECVERR, &on, sizeof on); }
+        break;
+    case 0xC8000019: // SIO_ADDRESS_LIST_SORT
+        e = s->af == AF_INET6 ? sort_destination_list(ib, in, ob, cap, &n) : WSAEINVAL;
         break;
     case 0x48000016: { // SIO_ADDRESS_LIST_QUERY: SOCKET_ADDRESS_LIST
         Addr a[16]; u32 k = local_addresses(s->af, a, 16), each = s->af == AF_INET6 ? 28 : 16; n = 8 + k * (16 + each);
@@ -1524,11 +1570,15 @@ static int ready_of(Sock *s, int ev) {
 }
 F(select) {
     FdSet *set[3] = { P(FdSet, 1), P(FdSet, 2), P(FdSet, 3) }; const i32 *tv = P(i32, 4); u32 total = 0, e = 0; int hits = 0;
-    for (int k = 0; k < 3; k++) if (set[k]) total += set[k]->n;
+    for (int k = 0; k < 3; k++) if (set[k]) {
+        if (set[k]->n > UINT32_MAX - total) return wfail(c, WSAEINVAL);
+        total += set[k]->n;
+    }
     if (!total) return wfail(c, WSAEINVAL);
     if (tv && (tv[0] < 0 || tv[1] < 0)) return wfail(c, WSAEINVAL);
     i64 until = !tv ? -1 : !tv[0] && !tv[1] ? 0 : now_ns() + tv[0] * 1000000000ll + tv[1] * 1000ll;
     struct pollfd small_p[64], *p = total <= 64 ? small_p : malloc(total * sizeof *p); Sock *small_s[64], **s = total <= 64 ? small_s : malloc(total * sizeof *s); u32 got = 0;
+    if (total > 64 && (!p || !s)) { free(p); free(s); return wfail(c, WSAENOBUFS); }
     for (int k = 0; k < 3 && !e; k++) for (u32 i = 0; set[k] && i < set[k]->n; i++) {
         if (!(s[got] = sock_get(c, set[k]->s[i]))) { e = WSAENOTSOCK; break; }
         p[got].events = k == 0 ? POLLIN : k == 1 ? POLLOUT : POLLPRI;
@@ -1536,7 +1586,16 @@ F(select) {
     }
     while (!e) {
         bool now = until == 0;
-        for (u32 i = 0; i < got; i++) { p[i].fd = idle(s[i]) ? -1 : s[i]->fd; p[i].revents = 0; if (s[i]->connecting && p[i].events != POLLIN) p[i].events |= POLLOUT; if (s[i]->failed && p[i].events & POLLPRI) now = true; }
+        for (u32 i = 0; i < got; i++) {
+            p[i].fd = idle(s[i]) ? -1 : s[i]->fd;
+            p[i].revents = 0;
+            if (p[i].events & POLLPRI) {
+                // exceptfds needs POLLOUT only to resolve a pending connect.
+                // Leaving it armed after success spins on the writable socket.
+                p[i].events = s[i]->connecting ? POLLPRI | POLLOUT : POLLPRI;
+                if (s[i]->failed) now = true;
+            }
+        }
         int r = poll(p, got, now ? 0 : left_ms(until));
         for (u32 i = 0; i < got; i++) if (atomic_load(&s[i]->closed)) e = WSAENOTSOCK;
         if (e || (r < 0 && errno != EINTR)) { if (!e) e = wsa_error(errno); break; }
@@ -1638,7 +1697,18 @@ static u64 set_events(Cpu *c, Sock *s, Obj *ev, u64 hwnd, u32 msg, int mask) {
     (void)c;
     pthread_mutex_lock(&s->mu);
     if (s->trace_id) net_delivery(s->trace_id, !mask ? "disable" : ev ? "event_select" : "async_select", (unsigned)mask);
-    Obj *old = s->event; s->event = mask ? ev : NULL; s->hwnd = hwnd; s->msg = msg; s->mask = mask; s->posted = s->pending = 0; s->nonblock = true;
+    Obj *old = s->event;
+    s->event = mask ? ev : NULL; s->hwnd = hwnd; s->msg = msg; s->mask = mask;
+    // CONNECT, initial WRITE and CLOSE describe the connection, not the
+    // registration. Keep enumerated edges across re-selection. A still
+    // pending edge belongs to the next enumeration, including its error.
+    const int edges = FD_CONNECT_ | FD_WRITE_ | FD_CLOSE_;
+    s->posted &= edges;
+    int pending = s->pending & edges;
+    s->pending = ev ? pending & mask : 0;
+    s->posted &= ~(pending & ~s->pending);
+    if (s->pending) completion_event_set(ev);
+    s->nonblock = true;
     if (mask) { watch(s); net_events(s); }
     pthread_mutex_unlock(&s->mu);
     obj_put(old); if (!mask) obj_put(ev);
@@ -1663,6 +1733,7 @@ F(WSAAsyncSelect) {
 F(WSAEnumNetworkEvents) {
     Sock *s = sock_get(c, arg(c, 0)); u32 *out = P(u32, 2); Obj *ev = arg(c, 1) ? completion_event_get(arg(c, 1)) : NULL;
     if (!s) { obj_put(ev); return wfail(c, WSAENOTSOCK); }
+    if (arg(c, 1) && !ev) { obj_put(&s->o); return wfail(c, WSAENOTSOCK); }
     if (!out) { obj_put(ev); obj_put(&s->o); return wfail(c, WSAEFAULT); }
     pthread_mutex_lock(&s->mu);
     if (ev) completion_event_reset(ev);
@@ -3119,6 +3190,15 @@ F(WinHttpSetTimeouts) {
     return 1;
 }
 F(WinHttpSetStatusCallback) { Inet *h = inet_get(c, arg(c, 0), 0); if (!h) return BAD; u64 old = h->cb; h->cb = arg(c, 1); h->cb_mask = U32(2); obj_put(&h->o); return old; }
+// The context value and PCCERT_CONTEXT are pointer sized in the caller's ABI.
+static u32 inet_set_context(Inet *h,const void *p,u32 bytes) {
+    const u32 n=wow_on?4:8;
+    if (!p || bytes<n) return ERR_PARAM;
+    u64 value=0;
+    memcpy(&value,p,n);
+    h->ctx=value;
+    return 0;
+}
 F(WinHttpSetOption) { // (handle, mục, giá trị, cỡ)
     u32 k = U32(1), v = arg(c, 2) && U32(3) >= 4 ? *P(u32, 2) : 0, e = 0;
     if (!arg(c, 0)) return 1;
@@ -3137,7 +3217,7 @@ F(WinHttpSetOption) { // (handle, mục, giá trị, cỡ)
         else h->response_ms = winhttp_ms(v);
         break;
     case 41: free(session_of(h)->agent); session_of(h)->agent = text_arg(arg(c, 2), U32(3), true); break;
-    case 45: if (U32(3) >= 8) h->ctx = *P(u64, 2); break;
+    case 45: e=inet_set_context(h,P(void,2),U32(3)); break;
     case 63: if (v & 1) h->no_cookies = true; if (v & 2) h->no_redirect = true; break;
     case 88: h->no_redirect = v == 0; break;
     case 118: e = E_BAD_OPTION; break; // không giải nén hộ: chương trình tự lo hoặc đừng xin gzip
@@ -3159,10 +3239,24 @@ static u64 query_option(Cpu *c, bool wide) { // (handle, mục, ra, *cỡ)
     if (arg(c, 0) && !h) return 0;
     if (!len) r = fail0(c, ERR_PARAM);
     else if (k == 34 && h && h->host) r = query_url(c, h, wide);
-    else if (h && (k == 78 || (k == 105 && h->win)) && h->kind >= K_REQUEST) { if (!h->npeer) r = fail0(c, E_WRONG_STATE); else if (*len < 8 || !arg(c, 2)) { *len = 8; r = fail0(c, ERR_BUFFER); } else { *P(u64, 2) = cert_context_chain(h->peer, h->npeer); *len = 8; } } // CERT_CONTEXT của máy chủ
+    else if (h && (k == 78 || (k == 105 && h->win)) && h->kind >= K_REQUEST) {
+        u32 n=wow_on ? 4 : 8;
+        if (!h->npeer) r=fail0(c,E_WRONG_STATE);
+        else if (*len<n || !arg(c,2)) { *len=n; r=fail0(c,ERR_BUFFER); }
+        else {
+            u64 value=cert_context_chain(h->peer,h->npeer);
+            if (!value) r=fail0(c,ERR_MEMORY);
+            else { memcpy(P(void,2),&value,n); *len=n; }
+        }
+    }
     else if (h && k == 31) { if (*len < 4 || !arg(c, 2)) r = fail0(c, ERR_BUFFER); else *P(u32, 2) = (h->secure ? 1 : 0) | (h->tls_suite ? 2 : 0) | (h->ignore & VE_UNTRUSTED ? 0x100 : 0) | (h->ignore & VE_USAGE ? 0x200 : 0) | (h->ignore & VE_NAME ? 0x1000 : 0) | (h->ignore & VE_DATE ? 0x2000 : 0); *len = 4; }
     else if (h && k == 36 && h->tls_suite) { if (*len < 4 || !arg(c, 2)) r = fail0(c, ERR_BUFFER); else *P(u32, 2) = h->tls_suite == 0x1301 || h->tls_suite == 0xc02b || h->tls_suite == 0xc02f ? 128 : 256; *len = 4; }
-    else if (k == 45 && h) { if (*len < 8) r = fail0(c, ERR_BUFFER); else *P(u64, 2) = h->ctx; *len = 8; }
+    else if (k == 45 && h) {
+        u32 n=wow_on ? 4 : 8;
+        if (*len<n || !arg(c,2)) r=fail0(c,ERR_BUFFER);
+        else memcpy(P(void,2),&h->ctx,n);
+        *len=n;
+    }
     else {
         if (h) v = k == 2 ? (h->win ? h->connect_ms : h->resolve_ms) : k == 3 ? h->connect_ms : k == 5 ? h->send_ms : k == 6 ? h->recv_ms : k == 7 ? (h->win ? h->recv_ms : h->response_ms) : k == 9 ? (u32)h->kind : 0;
         if (!arg(c, 2) || *len < 4) r = fail0(c, ERR_BUFFER); else *P(u32, 2) = v;
@@ -3280,7 +3374,11 @@ F(InternetCloseHandle) { return inet_close(c); }
 F(InternetSetOptionA) {
     Inet *h = arg(c, 0) ? inet_get(c, arg(c, 0), 0) : NULL; u32 k = U32(1), v = arg(c, 2) && U32(3) >= 4 ? *P(u32, 2) : 0; if (!h) return !arg(c, 0);
     u32 e = inet_options(h, k, P(void, 2), U32(3), false); if (e != ~0u) { obj_put(&h->o); return e ? fail0(c, e) : 1; }
-    if (k == 2) h->connect_ms = v; else if (k == 5) h->send_ms = v; else if (k == 6) h->recv_ms = v; else if (k == 45 && U32(3) >= 8) h->ctx = *P(u64, 2);
+    if (k == 2) h->connect_ms = v; else if (k == 5) h->send_ms = v; else if (k == 6) h->recv_ms = v;
+    else if (k == 45) {
+        e=inet_set_context(h,P(void,2),U32(3));
+        if(e) { obj_put(&h->o); return fail0(c,e); }
+    }
     obj_put(&h->o);
     return 1;
 }

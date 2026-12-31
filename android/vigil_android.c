@@ -203,7 +203,11 @@ void vigil_stop(void) {
     vigil_close_request();
     if (!thread_run(stop_main, NULL, 256 << 10)) { relay_stop(); _exit(130); }
 }
-void vigil_background(bool on) { snd_background(on); } // chưa đóng băng luồng Windows (AND-13): chương trình vẫn chạy, chỉ im tiếng
+void vigil_background(bool on) {
+    vigil_metrics_background(on);
+    role_app_background(on);
+    snd_background(on);
+}
 
 // ======== JNI: com.vigil.engine.Engine ========
 static JavaVM *vm; static jclass engine; static jmethodID on_log, on_rumble, on_renew;
@@ -405,6 +409,16 @@ static jint j_desk_run(JNIEnv *e, jclass c, jstring exe, jobjectArray args, jstr
     return r;
 }
 static jbyteArray j_desk_rows(JNIEnv *e, jclass c) { (void)c; enum { CAP = 128 << 10 }; char *b = malloc(CAP); if (!b) return NULL; const int n = ban_rows(b, CAP); jbyteArray a = bytes_of(e, b, (size_t)n); free(b); return a; }
+static jbyteArray j_tray_rows(JNIEnv *e, jclass c) {
+    (void)c;
+    char rows[20 << 10];
+    int n = ban_tray_rows(rows, sizeof rows);
+    return bytes_of(e, rows, (size_t)n);
+}
+static jboolean j_tray_select(JNIEnv *e, jclass c, jint cookie) {
+    (void)e; (void)c;
+    return ban_tray_select((u32)cookie);
+}
 static jint j_desk_wait(JNIEnv *e, jclass c, jint seen, jint ms) { (void)e; (void)c; return (jint)ban_wait((u32)seen, ms); }
 static void j_desk_do(JNIEnv *e, jclass c, jint h, jint what, jint l, jint t, jint r, jint b) { (void)e; (void)c; ban_do_rect((u32)h, what, l, t, r, b); }
 static jboolean j_desk_thumb(JNIEnv *e, jclass c, jint h, jintArray out, jint w, jint k) {
@@ -434,6 +448,7 @@ VIGIL_API jint JNI_OnLoad(JavaVM *v, void *x) {
     prctl(PR_SET_DUMPABLE, 1); // bản phát hành bị hệ thống đặt 0: /proc/self/pagemap thuộc root, RAM ảo không đọc được trang và game hết RAM
     (void)x;
     static const JNINativeMethod fn[] = {
+        { "trayRows", "()[B", (void *)j_tray_rows }, { "traySelect", "(I)Z", (void *)j_tray_select },
         { "builtin", "(Ljava/lang/String;)Z", (void *)j_builtin },
         { "start", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", (void *)j_start },
         { "surface", "(Landroid/view/Surface;)V", (void *)j_surface }, { "stop", "()V", (void *)j_stop }, { "background", "(Z)V", (void *)j_background },

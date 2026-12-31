@@ -1,5 +1,6 @@
 #version 450
 // glslc -O -mfmt=c d3d_gs_sum.comp -o d3d_gs_sum.inc
+// glslc -DDYNAMIC_PATCH -O -mfmt=c d3d_gs_sum.comp -o d3d_patch_sum.inc
 // Unconditional integer atomics and closed counter-to-bitset chains.
 layout(local_size_x=64) in;
 #ifdef DYNAMIC_PATCH
@@ -40,6 +41,35 @@ bool restart(uint i){
     return stride==4 ? word==0xffffffffu : ((word>>((b&2u)*8u))&65535u)==65535u;
 }
 shared uint partial[64];
+// Triangle strip adjacency consumes six vertices and then two per triangle.
+// A cut restarts pairing even when it follows an odd run. Count closed runs
+// locally and merge only boundary runs. Reads each source index exactly once.
+shared uvec3 runs[64];
+uint trianglesAdj(uint n){return n<6u?0u:(n-4u)/2u;}
+uint triangleStripAdj(uint start,uint n,uint lane){
+    uint width=(n+63u)/64u;
+    uint prefix=0xffffffffu, closed=0u, tail=0u;
+    uint end=min(n,(lane+1u)*width);
+    for(uint j=lane*width;j<end;++j){
+        if(!restart(start+j)){++tail;continue;}
+        if(prefix==0xffffffffu)prefix=tail;
+        else closed+=trianglesAdj(tail);
+        tail=0u;
+    }
+    runs[lane]=uvec3(prefix,closed,tail);
+    barrier();
+    if(lane!=0u)return 0u;
+    uint total=0u,carry=0u;
+    for(uint k=0u;k<64u;++k){
+        uvec3 r=runs[k];
+        if(r.x!=0xffffffffu){
+            total+=trianglesAdj(carry+r.x)+r.y;
+            carry=0u;
+        }
+        carry+=r.z;
+    }
+    return total+trianglesAdj(carry);
+}
 void main(){
     uint lane=gl_LocalInvocationIndex;
     uint n=count, inst=instances, start=first;
@@ -48,7 +78,7 @@ void main(){
         if(stride!=0) start=args[argWord+2];
     }
     if(n<arity || inst==0)return;
-    uint prim=strip!=0 ? n-arity+1 : n/arity;
+    uint prim=strip!=0 ? (arity==6u?trianglesAdj(n):n-arity+1u) : n/arity;
 #ifdef DYNAMIC_PATCH
     // OR only needs visibility. Closed tickets need the exact count.
     // Out-of-range constant buffer reads are zero (culled patch).
@@ -68,11 +98,20 @@ void main(){
         // and a final center vertex for even counts. Euler: T=B+2*I-2.
         uvec4 seg=uvec4(ceil(clamp(mix(vec4(1.0),f,greaterThan(f,vec4(1.0))),1.0,64.0)));
         uint boundary=seg[factorMap&3u]+seg[(factorMap>>2)&3u]+seg[(factorMap>>4)&3u];
-        uint inside=seg[(factorMap>>6)&3u];
-        if(boundary>3u)inside=max(inside,2u);
-        uint h=inside>>1;
-        uint interior=(inside&1u)!=0u?3u*h*h:1u+3u*h*(h-1u);
-        live+=boundary+2u*interior-2u;
+        uint fourth=seg[(factorMap>>6)&3u];
+        uint interior;
+        if((factorMap&4096u)!=0u){
+            boundary+=fourth;
+            uint u=seg[(factorMap>>8)&3u],v=seg[(factorMap>>10)&3u];
+            if(boundary>4u || u>1u || v>1u){u=max(u,2u);v=max(v,2u);}
+            interior=(u-1u)*(v-1u);
+        }else{
+            uint inside=boundary>3u?max(fourth,2u):fourth;
+            uint h=inside>>1;
+            interior=(inside&1u)!=0u?3u*h*h:1u+3u*h*(h-1u);
+        }
+        // Without a geometry shader, replay the unique domain points.
+        live+=(factorMap&8192u)!=0u?boundary+interior:boundary+2u*interior-2u;
     }
     partial[lane]=live;
     barrier();
@@ -81,19 +120,23 @@ void main(){
     for(uint i=0u;i<64u;i++)total+=partial[i];
     if(total==0u)return;
     if(kind==4u)atomicOr(dst[address],value);
+    else if(kind==1u)atomicAdd(dst[address],total*value*inst);
     else if(kind==10u){
-        // 4096 patches * <= 6144 triangles * 3 corners fits uint.
+        // 4096 patches * <= 8192 triangles * 3 corners fits uint.
         uint perInstance=total*value;
         ticketAdd(perInstance*inst,min(32u,min(perInstance,32u)*min(inst,32u)));
     }
     return;
 #endif
-    if(stride!=0){
-        if(start>available || n>available-start)return;
+    if(stride!=0 && (start>available || n>available-start))return;
+    if(stride!=0 && arity==6u){
+        prim=triangleStripAdj(start,n,lane);
+    }else if(stride!=0){
         uint valid=0;
         for(uint i=lane;i<prim;i+=64){
             uint k=start+i;
-            if(!restart(k) && !restart(k+1) && (arity==2 || !restart(k+2)))valid++;
+            if(!restart(k) && !restart(k+1) && (arity==2 || !restart(k+2)) &&
+               (arity!=4 || !restart(k+3)))valid++;
         }
         partial[lane]=valid;
         barrier();
@@ -105,10 +148,11 @@ void main(){
     }
     if(lane!=0 || prim==0)return;
     // Divide the even factor before multiplication to preserve modulo 2^32.
-    uint sum=kind==1 ? prim*value :
+    // Với PrimitiveID, value là số lượt GS chạy cho mỗi primitive.
+    uint sum=kind==1 ? prim :
         ((prim&1u)==0 ? (prim>>1)*(prim-1) : prim*((prim-1)>>1));
     switch(kind){
-    case 1: case 2: atomicAdd(dst[address],sum*inst); break;
+    case 1: case 2: atomicAdd(dst[address],sum*value*inst); break;
     case 3: atomicAnd(dst[address],value); break;
     case 4: atomicOr(dst[address],value); break;
     case 5: if((prim&inst&1u)!=0u)atomicXor(dst[address],value); break;

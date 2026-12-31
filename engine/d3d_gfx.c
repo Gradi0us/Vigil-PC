@@ -22,6 +22,7 @@
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #include "d3d_area.h"
+#include "d3d_vs_link.h"
 enum { NCB = 16, NSAMP = 16, NSRV = 128, NUAV = 64, SLOTS = NCB + NSAMP + NSRV + NUAV * 2, NVB = 32, NATTR = 32, NSTAGE = 6, NBATCH = 6, NVP = 16, TRIM_EVERY = 32 };
 enum { PRE, BEF, MAIN }; // theo thứ tự chạy
 #define S_COLOR VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
@@ -76,7 +77,7 @@ typedef struct {
     u32 max, vertices, stride[4], slots[4], count;
     struct { u8 stream, slot, src, n; u32 off; } field[128];
 } SoLayout;
-struct GShader { GObj o; Dev *d; struct GShader *peer; u8 gs_arity, sum_kind, sum_slot, tess_activity, tess_lanes; u32 sum_word, sum_value, ticket_word, ticket_bias, ticket_step; u16 tess_triangles; u8 tess_factor_map; u64 hash; bool listed; int stage; u32 id; VkShaderModule mod; VkDescriptorSetLayout dsl; Bind *b; int nb, ndyn; u32 in_mask, out_mask; u8 in_type[32]; bool xfb, sample_rate, vs_uav_compute, replay_stride; u8 fetch_n, fetch_reg[VS_FETCH_MAX], fetch_slot[VS_FETCH_MAX], fetch_type[VS_FETCH_MAX], fetch_meta_slot; u8 vs_attr, vs_ib_slot, vs_args_slot, vs_replay_slot_plus_one; u32 bytes; SoLayout *so; GShader *base; GSpecialize build; void *data; };
+struct GShader { GObj o; Dev *d; struct GShader *peer; u8 gs_arity, sum_kind, sum_slot, tess_activity, tess_lanes; u32 sum_word, sum_value, ticket_word, ticket_bias, ticket_step; u16 tess_triangles, tess_vertices, tess_factor_map; u64 hash; bool listed; int stage; u32 id; VkShaderModule mod; VkDescriptorSetLayout dsl; Bind *b; int nb, ndyn; u32 in_mask, out_mask; u8 in_type[32]; bool xfb, sample_rate, vs_uav_compute, replay_stride; u8 fetch_n, fetch_reg[VS_FETCH_MAX], fetch_type[VS_FETCH_MAX]; VsReplayLayout vs_layout; u8 vs_attr; bool vs_has_output; u32 bytes; SoLayout *so; GShader *base; GSpecialize build; void *data; };
 typedef struct { // mọi thứ làm nên một pipeline, trừ phần trạng thái động
     u32 sh[5], vi, sample_mask; u8 topo, patch, samples, wire, clamp, a2c, logic, nrt; u32 zero_in; VkFormat rt[8], depth, stencil; struct { u8 on, src, dst, op, srca, dsta, opa, mask; } bl[8];
 } PKey;
@@ -447,11 +448,17 @@ enum { RES_LEAN = 5, LEAN_AT = SLOTS * 2 };          // Bind.cls: bảng độ l
 static bool gfx_locate(void *who, int stage, const ShRes *r, ShLoc *out) {
     static const u16 base[] = { [RES_CBV] = 0, [RES_SAMPLER] = NCB, [RES_SRV] = NCB + NSAMP, [RES_UAV] = NCB + NSAMP + NSRV }, room[] = { [RES_CBV] = NCB, [RES_SAMPLER] = NSAMP, [RES_SRV] = NSRV, [RES_UAV] = NUAV };
     (void)who; u32 n = r->count ? r->count : 1;
+    if (r->cls == RES_VS_BUFFER) {
+        if (stage != SH_CS || r->dim != DIM_RAW || r->reg >= VS_BUF_COUNT || r->count != 1 ||
+            r->counter || r->space || !!r->written != (r->reg == VS_BUF_OUT)) return false;
+        *out = (ShLoc){ .how = LOC_SET, .set = stage_set[SH_CS], .binding = LEAN_AT + 2 + r->reg };
+        return true;
+    }
     if (r->counter >= 2 && r->dim == DIM_NONE) { // SRV lệch lề thì đã đọc qua bản chép, bộ đếm luôn tròn lề: chỉ UAV cần
         if (r->counter != 2 || r->cls != RES_UAV || stage < 0 || stage >= NSTAGE || r->reg >= NUAV) return false;
         *out = (ShLoc){ .how = LOC_SET, .set = stage_set[stage], .binding = LEAN_AT + (stage == SH_DS), .index = r->reg }; return true;
     }
-    if (stage < 0 || stage >= NSTAGE || r->cls > RES_SAMPLER || r->space || r->reg >= room[r->cls] || r->reg + n > room[r->cls]) return false;
+    if (stage < 0 || stage >= NSTAGE || r->cls > RES_SAMPLER || r->space || r->reg >= room[r->cls] || n > room[r->cls] - r->reg) return false;
     *out = (ShLoc){ .how = LOC_SET, .set = stage_set[stage], .binding = base[r->cls] + r->reg + (stage == SH_DS ? SLOTS : 0), .array = n > 1 };
     if (r->cls == RES_UAV && r->counter && r->dim == DIM_NONE) out->binding += NUAV;
     return true;
@@ -505,15 +512,15 @@ static void scan_spirv(GShader *g, const u32 *w, size_t n) { // location nào đ
 static GShader *shader_create(Dev *d, const Shader *s, bool replay) {
     Shader lowered;
     if (s->vs_uav_compute) {
-        if (s->stage != SH_VS || s->out_n < 0 || s->replay_regs > 8 || !!s->replay_regs != !!s->out_n || s->res_n < 2 + !!s->out_n || !s->res) return NULL;
+        if (s->stage != SH_VS || s->out_n < 0 || s->replay_regs > 32 || !!s->replay_regs != !!s->out_n || s->res_n < 2 + !!s->out_n || !s->res) return NULL;
         if (s->out_n) {
             const ShRes *pos = &s->res[s->res_n-3];
-            if (pos->cls != RES_UAV || pos->dim != DIM_RAW || pos->reg >= NUAV || !pos->written) return NULL;
+            if (pos->cls != RES_VS_BUFFER || pos->dim != DIM_RAW || pos->reg != VS_BUF_OUT || !pos->written) return NULL;
         }
         const ShRes *arg = &s->res[s->res_n-2];
-        if (arg->cls != RES_SRV || arg->dim != DIM_RAW || arg->reg >= NSRV) return NULL;
+        if (arg->cls != RES_VS_BUFFER || arg->dim != DIM_RAW || arg->reg != VS_BUF_ARGS) return NULL;
         const ShRes *ib = &s->res[s->res_n-1];
-        if (ib->cls != RES_SRV || ib->dim != DIM_RAW || ib->reg >= NSRV) return NULL;
+        if (ib->cls != RES_VS_BUFFER || ib->dim != DIM_RAW || ib->reg != VS_BUF_IB) return NULL;
         lowered = *s;
         lowered.stage = SH_CS;
         s = &lowered;
@@ -529,6 +536,10 @@ static GShader *shader_create(Dev *d, const Shader *s, bool replay) {
         Bind b = { .cls = r->cls, .dim = r->dim, .comp = r->comp, .written = r->written, .reg = (u16)r->reg, .binding = (u16)l.binding, .count = (u16)(r->count ? r->count : 1), .size = r->size };
         bool raw = r->dim == DIM_RAW || r->dim == DIM_STRUCT;
         switch (r->cls) {
+        case RES_VS_BUFFER:
+            if (!s->vs_uav_compute) { drop(g); return NULL; }
+            b.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            break;
         case RES_CBV: b.type = r->size > 4096 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; break;
         case RES_SRV: b.type = r->dim == DIM_TBUF ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : raw ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; break;
         case RES_UAV: b.type = r->dim == DIM_TBUF ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : raw ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; break;
@@ -544,25 +555,30 @@ static GShader *shader_create(Dev *d, const Shader *s, bool replay) {
     g->replay_stride = replay; // Publish immutable layout metadata before ahead_add.
     g->vs_uav_compute = s->vs_uav_compute;
     if (s->vs_uav_compute) {
-        if (s->fetch_n>VS_FETCH_MAX || (s->fetch_n>VS_FETCH_INLINE && s->fetch_meta_slot>=NSRV)) {
+        if (s->fetch_n>VS_FETCH_MAX) {
             drop(g); return NULL;
         }
-        g->fetch_meta_slot=s->fetch_meta_slot;
+        if (s->out_n && !vs_replay_layout(s,&g->vs_layout)) { drop(g); return NULL; }
         g->fetch_n=s->fetch_n;
         for (int f=0;f<s->fetch_n;f++) {
             g->fetch_reg[f]=s->fetch_reg[f];
             g->fetch_type[f]=s->fetch_type[f];
-            g->fetch_slot[f]=s->fetch_slot[f];
         }
     }
     g->vs_attr = s->vs_uav_compute && s->replay_regs ? s->replay_regs - 1 : 0;
-    if (g->vs_uav_compute && s->out_n) g->vs_replay_slot_plus_one = (u8)(s->res[s->res_n-3].reg + 1);
-    if (g->vs_uav_compute) g->vs_args_slot = (u8)s->res[s->res_n-2].reg;
-    if (g->vs_uav_compute) g->vs_ib_slot = (u8)s->res[s->res_n-1].reg;
-    g->tess_activity=s->tess_activity; g->tess_triangles=s->tess_triangles; g->tess_factor_map=s->tess_factor_map;
+    g->vs_has_output = s->vs_uav_compute && s->out_n;
+    g->tess_activity=s->tess_activity; g->tess_triangles=s->tess_triangles; g->tess_vertices=s->tess_vertices; g->tess_factor_map=s->tess_factor_map;
     g->tess_lanes=s->tess_lanes;
     scan_spirv(g, s->code, s->words);
-    VkDescriptorSetLayoutBinding lb[SLOTS + 2]; g->dsl = dsl_get(d, lb, bind_list(g, lb, 0));
+    VkDescriptorSetLayoutBinding lb[SLOTS + VS_BUF_COUNT + 2];
+    // Both gather and texel writes can use one entry per array element.
+    // HS and DS share a set, with SLOTS plus one lean table per stage.
+    u32 remaining = SLOTS + 1 + (s->vs_uav_compute ? VS_BUF_COUNT : 0);
+    for (int k = 0; k < g->nb; k++) {
+        if (g->b[k].count > remaining) { drop(g); return NULL; }
+        remaining -= g->b[k].count;
+    }
+    g->dsl = dsl_get(d, lb, bind_list(g, lb, 0));
     VkShaderModuleCreateInfo i = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, s->words * 4, s->code };
     if (!g->dsl || d->vkCreateShaderModule(d->h, &i, NULL, &g->mod) != VK_SUCCESS) { drop(g); return NULL; }
     g->bytes = (u32)s->words * 4; ram_add(RAM_SHADER, g->bytes); // driver giữ một bản trong module
@@ -579,7 +595,9 @@ GShader *gshader_split_gs(Dev *d, const Shader *raster) {
     gs->ticket_bias = raster->ticket_bias;
     gs->ticket_step = raster->ticket_step;
     gs->sum_value = raster->gs_sum_value;
-    gs->gs_arity = (u8)(raster->stage == SH_HS ? raster->cp_in : raster->gs_in);
+    // D3D_PRIMITIVE_LINE_ADJ và TRIANGLE_ADJ có mã 6, 7 nhưng nhận 4, 6 đỉnh.
+    gs->gs_arity = (u8)(raster->stage == SH_HS ? raster->cp_in :
+                        raster->gs_in==6 ? 4 : raster->gs_in==7 ? 6 : raster->gs_in);
     return gs;
 }
 GShader *gshader_new(Dev *d, const Shader *s) { return shader_create(d, s, false); }
@@ -701,8 +719,11 @@ struct GCtx {
     DrawArea planned; bool narrow;
     GShader *vs_convert, *gs_sum, *patch_sum;
     GView *vs_args, *vs_positions, *vs_fetch_meta;
+    GView *const *vs_buffers; // Borrowed from vs_uav_draw during its compute pass.
     u32 vs_fetch_words[4*VS_FETCH_MAX];
     GShader *vs_replay[16];
+    struct { GShader *shader; VsReplayLayout layout; bool indirect; } vs_links[16];
+    unsigned vs_link_next;
     Dev *d; Line *l; State s; GList *rec; bool dead;
     Batch b[NBATCH]; int bi; bool open, pre_used, main_used; Up *spare; int nspare, cspare;
     Bars bar[3]; u64 bar_next, draw_id;
@@ -713,6 +734,7 @@ struct GCtx {
     bool wait_variant; VkPipeline pipe_now, cs_now; VkPipelineLayout lay_now, cs_lay; u64 set_key[5]; VkDescriptorSet set_h[5]; u32 dyn[5][8]; bool set_on[5]; u32 live_now;
     struct { u32 v[NUAV]; VkBuffer h; u64 at, batch; } lean; // bảng độ lệch UAV ghi gần nhất
     Pipe *pt[1024]; int npipe; u32 dead_seen; bool no_drain; u32 trimmed; Vi *vi; int nvi, cvi; u32 vi_now; bool vi_dirty;
+    u32 vb_slots; bool vb_zero; // Logical IA slots, packed in ascending order, then optional zero input.
     struct { u64 key; VkPipelineLayout h; } *pl; int npl, cpl;
     struct { VkPipeline h; u32 id; u64 last; } *cp; int ncp, ccp;
     GTex *flat; GBuf *zero; GView *nil[16][3][2]; GSamp *nil_samp;
@@ -1118,6 +1140,12 @@ static void end_pass(GCtx *g) {
     for (int k = 0; k < 8; k++) { drop(g->pass.rt[k]); g->pass.rt[k] = NULL; }
     drop(g->pass.ds); g->pass.ds = NULL;
 }
+// UAV-only D3D11 rasterization truncates the fractional viewport border,
+// even with 16 forced samples. Clamp before converting invalid coordinates.
+static u32 viewport_bound(float coord, u32 limit) {
+    if (!(coord > 0.0f)) return 0;
+    return coord >= (float)limit ? limit : (u32)coord;
+}
 static bool begin_pass(GCtx *g) {
     State *s = &g->s; GView *all[9], *rt[8] = { 0 }, *dv = s->ds; int n = 0, nrt = s->nrt, guess = -1; u32 w = ~0u, h = ~0u, layers = ~0u, samples = 0; PKey fm; memset(&fm, 0, sizeof fm);
     for (int k = 0; k < nrt; k++) rt[k] = s->rt[k];
@@ -1138,8 +1166,14 @@ static bool begin_pass(GCtx *g) {
         samples = z;
     }
     if (!n) { // không đích nào: kích thước lấy theo viewport
-        w = h = 1; layers = 1; samples = s->rs.forced_samples ? s->rs.forced_samples : 1; for (int k = 0; k < s->nvp; k++) { float x = s->vp[k].x + s->vp[k].width, y = s->vp[k].y + s->vp[k].height; if (x > (float)w) w = (u32)x; if (y > (float)h) h = (u32)y; }
-        w = MIN(w, g->d->props.limits.maxFramebufferWidth); h = MIN(h, g->d->props.limits.maxFramebufferHeight);
+        w = h = 1; layers = 1; samples = s->rs.forced_samples ? s->rs.forced_samples : 1;
+        const VkPhysicalDeviceLimits *lim = &g->d->props.limits;
+        for (int k = 0; k < s->nvp; ++k) {
+            const VkViewport *vp = &s->vp[k];
+            u32 right = viewport_bound(vp->x + vp->width, lim->maxFramebufferWidth);
+            u32 bottom = viewport_bound(vp->y + vp->height, lim->maxFramebufferHeight);
+            w = MAX(w, right); h = MAX(h, bottom);
+        }
     }
     VkClearValue cv[10]; bool has[10] = { 0 }, blank[9];
     for (int k = 0; k < n; k++) {
@@ -1196,8 +1230,10 @@ static bool pass_fits(GCtx *g) { // đích mới là tập con của pass đang 
     for (int k = 0; k < 8; k++) { if (k < s->nrt && s->rt[k]) { any = true; if (s->rt[k] != g->pass.rt[k]) return false; } }
     if (!any) {
         if (g->pass.ds || g->pass.nrt || g->pass.samples != (s->rs.forced_samples ? s->rs.forced_samples : 1u)) return false;
+        const VkPhysicalDeviceLimits *lim = &g->d->props.limits;
         for (int k = 0; k < s->nvp; k++)
-            if (s->vp[k].x + s->vp[k].width > (float)g->pass.w || s->vp[k].y + s->vp[k].height > (float)g->pass.h) return false;
+            if (viewport_bound(s->vp[k].x + s->vp[k].width, lim->maxFramebufferWidth) > g->pass.w ||
+                viewport_bound(s->vp[k].y + s->vp[k].height, lim->maxFramebufferHeight) > g->pass.h) return false;
         return true;
     }
     for (int k = 0; k < g->nclr; k++) for (int j = 0; j < 9; j++) { GView *v = j < 8 ? j < s->nrt ? s->rt[j] : NULL : s->ds; if (v && v->v.tex == g->clr[k].v->v.tex) return false; }
@@ -1207,6 +1243,7 @@ static u32 live_mask(const GCtx *g) { u32 m = g->s.ds ? 256 : 0; for (int k = 0;
 
 // ---- pipeline ----
 static VkPipelineLayout layout_get(GCtx *g, const VkDescriptorSetLayout *set, u32 n, bool replay) {
+    for (u32 i = 0; i < n; ++i) if (!set[i]) return VK_NULL_HANDLE;
     u64 key = hash64(set, n * sizeof *set) + n + (replay ? 8u : 0u); VkPipelineLayout h = VK_NULL_HANDLE; for (int k = 0; k < g->npl; k++) if (g->pl[k].key == key) return g->pl[k].h;
     // One descriptor set denotes a compute layout. Keep async and inline layouts compatible.
     VkPushConstantRange pc = replay ? (VkPushConstantRange){ VK_SHADER_STAGE_VERTEX_BIT, 0, 4 }
@@ -1222,24 +1259,62 @@ static u32 layout_sets(Dev *d, GShader *const *s, VkDescriptorSetLayout set[4]) 
     if (s[SH_HS] && s[SH_DS]) { n = 4; set[3] = s[SH_HS]->nb && s[SH_DS]->nb ? dsl_get(d, lb, bind_list(s[SH_DS], lb, bind_list(s[SH_HS], lb, 0))) : s[SH_DS]->nb ? s[SH_DS]->dsl : s[SH_HS]->dsl; }
     return n;
 }
-static VkPipelineLayout gfx_layout(GCtx *g) { VkDescriptorSetLayout set[4]; u32 n = layout_sets(g->d, g->s.sh, set); return layout_get(g, set, n, g->s.sh[SH_VS]->replay_stride); }
+static VkPipelineLayout gfx_layout(GCtx *g, const PKey *key) {
+    // Match the async pipeline. Dormant HS/DS must not keep set 3 live
+    // while non-patch draws consume the descriptor dirty bits.
+    GShader *active[5];
+    for (int i = 0; i < 5; ++i) active[i] = key->sh[i] ? g->s.sh[i] : NULL;
+    VkDescriptorSetLayout set[4]; u32 n = layout_sets(g->d, active, set);
+    return layout_get(g, set, n, active[SH_VS]->replay_stride);
+}
+// Derive both async pipeline bindings and draw bindings from the same layout
+// and VS. A sparse slot (even 31) costs just one Vulkan binding. Missing
+// locations share one extra binding, never a reserved application slot.
+typedef struct { u32 attrs, slots, missing; } VertexInputs;
+static VertexInputs vertex_inputs(const Vi *vi, u32 mask) {
+    VertexInputs v = { .missing = mask };
+    for (int j = 0; j < vi->n && j < NATTR && v.missing; j++) {
+        const GAttr *a = &vi->a[j];
+        if (a->slot >= NVB || a->loc >= 32 || !(v.missing & (1u << a->loc))) continue;
+        v.attrs |= 1u << j;
+        v.slots |= 1u << a->slot;
+        v.missing &= ~(1u << a->loc);
+    }
+    return v;
+}
 static VkPipeline pipe_build(Dev *d, GShader *const *s, const Vi *vi, const PKey *k, VkPipelineLayout lay) {
     VkPipelineShaderStageCreateInfo st[5]; u32 ns = 0; VkPipeline h = VK_NULL_HANDLE;
     for (int j = 0; j < 5; j++) if (k->sh[j]) st[ns++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = stage_bit(j), .module = s[j]->mod, .pName = "main" };
-    VkVertexInputAttributeDescription at[NATTR + 32]; VkVertexInputBindingDescription bd[NVB + 1]; VkVertexInputBindingDivisorDescriptionEXT dv[NVB]; u32 na = 0, nb = 0, nd = 0, seen = 0, locs = 0;
-    for (int j = 0; j < vi->n; j++) {
-        const GAttr *a = &vi->a[j]; if (a->slot >= NVB - 1 || a->loc >= 32 || !(s[SH_VS]->in_mask >> a->loc & 1) || (locs >> a->loc & 1)) continue;
-        locs |= 1u << a->loc; at[na++] = (VkVertexInputAttributeDescription){ a->loc, a->slot, a->fmt, a->off }; if (seen >> a->slot & 1) continue;
-        seen |= 1u << a->slot; bd[nb++] = (VkVertexInputBindingDescription){ a->slot, 0, a->instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX };
-        if (a->instance && a->step != 1 && d->vertex_divisor) dv[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){ a->slot, a->step };
+    u32 mask = s[SH_VS]->in_mask;
+    VertexInputs inputs = vertex_inputs(vi, mask);
+    u32 nbind = (u32)__builtin_popcount(inputs.slots) + (inputs.missing != 0);
+    const VkPhysicalDeviceLimits *limits = &d->props.limits;
+    if (inputs.missing != k->zero_in || nbind > NVB || nbind > limits->maxVertexInputBindings ||
+        (limits->maxVertexInputAttributes < 32 && (mask >> limits->maxVertexInputAttributes))) return VK_NULL_HANDLE;
+    VkVertexInputAttributeDescription at[32]; VkVertexInputBindingDescription bd[NVB]; VkVertexInputBindingDivisorDescriptionEXT dv[NVB]; u32 na = 0, nb = 0, nd = 0, seen = 0;
+    for (u32 bits = inputs.attrs; bits; bits &= bits - 1) {
+        const GAttr *a = &vi->a[__builtin_ctz(bits)];
+        u32 bit = 1u << a->slot, binding = (u32)__builtin_popcount(inputs.slots & (bit - 1));
+        at[na++] = (VkVertexInputAttributeDescription){ a->loc, binding, a->fmt, a->off };
+        if (seen & bit) continue;
+        seen |= bit; bd[nb++] = (VkVertexInputBindingDescription){ binding, 0, a->instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX };
+        if (a->instance && a->step != 1 && d->vertex_divisor) dv[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){ binding, a->step };
     }
-    for (u32 l = 0; l < 32; l++) if ((k->zero_in >> l & 1) && !(locs >> l & 1)) { // shader đọc ô mà input layout không có: cho số 0
-        if (!(seen >> (NVB - 1) & 1)) { seen |= 1u << (NVB - 1); bd[nb++] = (VkVertexInputBindingDescription){ NVB - 1, 0, VK_VERTEX_INPUT_RATE_VERTEX }; }
-        at[na++] = (VkVertexInputAttributeDescription){ l, NVB - 1, s[SH_VS]->in_type[l] == 1 ? VK_FORMAT_R32G32B32A32_UINT : s[SH_VS]->in_type[l] == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT, 0 };
+    if (inputs.missing) {
+        u32 zero = nb;
+        bd[nb++] = (VkVertexInputBindingDescription){ zero, 0, VK_VERTEX_INPUT_RATE_VERTEX };
+        for (u32 bits = inputs.missing; bits; bits &= bits - 1) {
+            u32 l = (u32)__builtin_ctz(bits);
+            at[na++] = (VkVertexInputAttributeDescription){ l, zero, s[SH_VS]->in_type[l] == 1 ? VK_FORMAT_R32G32B32A32_UINT : s[SH_VS]->in_type[l] == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT, 0 };
+        }
     }
     VkPipelineVertexInputDivisorStateCreateInfoEXT vd = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT, NULL, nd, dv };
     VkPipelineVertexInputStateCreateInfo vs = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nd ? &vd : NULL, 0, nb, bd, na, at };
-    static const VkPrimitiveTopology tops[] = { VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST };
+    static const VkPrimitiveTopology tops[] = { VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
+        VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST,
+        VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY,
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY };
+    if (k->topo>=COUNT(tops)) return VK_NULL_HANDLE;
     VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, tops[k->topo], false };
     VkPipelineTessellationStateCreateInfo ts = { VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, NULL, 0, k->patch ? k->patch : 1 };
     VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
@@ -1272,6 +1347,7 @@ static VkPipeline compute_build(Dev *d, const GShader *h, VkPipelineLayout lay) 
     VkPipeline p = VK_NULL_HANDLE; if (d->vkCreateComputePipelines(d->h, d->cache, 1, &i, NULL, &p) != VK_SUCCESS) { fprintf(stderr, "vigil-run: driver không dựng được compute pipeline\n"); p = VK_NULL_HANDLE; } return p;
 }
 static VkPipelineLayout ahead_layout(Dev *d, const VkDescriptorSetLayout *set, u32 n, bool replay) { // giữ ah.mu
+    for (u32 i = 0; i < n; ++i) if (!set[i]) return VK_NULL_HANDLE;
     u64 key = hash64(set, n * sizeof *set) + n + (replay ? 8u : 0u); for (int k = 0; k < ah.nlay; k++) if (ah.lay[k].key == key) return ah.lay[k].h;
     // One descriptor set denotes a compute layout. Keep async and inline layouts compatible.
     VkPushConstantRange pc = replay ? (VkPushConstantRange){ VK_SHADER_STAGE_VERTEX_BIT, 0, 4 }
@@ -1425,15 +1501,22 @@ static VkPipeline pipe_get(GCtx *g, const PKey *k, VkPipelineLayout lay) {
 static bool pipe_bind(GCtx *g, const PKey *preview) {
     State *s = &g->s; PKey k = preview ? *preview : g->pass.fm; Dev *d = g->d;
     if (g->vi_dirty) {
-        g->vi_dirty = false; Vi v; memset(&v, 0, sizeof v); v.n = s->nattr; memcpy(v.a, s->attr, (size_t)s->nattr * sizeof *v.a); int j = 0; while (j < g->nvi && memcmp(&g->vi[j], &v, sizeof v)) j++;
+        Vi v; memset(&v, 0, sizeof v); v.n = s->nattr; memcpy(v.a, s->attr, (size_t)s->nattr * sizeof *v.a); int j = 0; while (j < g->nvi && memcmp(&g->vi[j], &v, sizeof v)) j++;
         if (j == g->nvi) { if (g->nvi == g->cvi) { int cap = g->cvi ? g->cvi * 2 : 16; Vi *t = realloc(g->vi, (size_t)cap * sizeof *t); if (!t) return false; g->vi = t; g->cvi = cap; } g->vi[g->nvi++] = v; }
-        g->vi_now = (u32)j;
+        g->vi_now = (u32)j; g->vi_dirty = false;
     }
     for (int j = 0; j < 5; j++) k.sh[j] = s->sh[j] ? s->sh[j]->id : 0;
-    k.vi = g->vi_now; k.topo = s->topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 0 : s->topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? 3 : (s->topo >= 1 && s->topo <= 2) || s->topo == 6 || s->topo == 7 ? 1 : 2;
+    k.vi = g->vi_now;
+    // Pipeline GS phải giữ đủ đỉnh lân cận ngay lúc biên dịch trên GPU di động.
+    if (s->topo>=VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY &&
+        s->topo<=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY)
+        k.topo=(u8)(4+s->topo-VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY);
+    else k.topo = s->topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 0 :
+        s->topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? 3 :
+        s->topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || s->topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ? 1 : 2;
     if (k.topo == 3) { if (!s->sh[SH_HS] || !s->sh[SH_DS]) return false; k.patch = (u8)s->patch; } else k.sh[SH_HS] = k.sh[SH_DS] = 0;
-    u32 locs = 0; for (int j = 0; j < s->nattr; j++) if (s->attr[j].loc < 32 && s->attr[j].slot < NVB - 1) locs |= 1u << s->attr[j].loc;
-    k.zero_in = s->sh[SH_VS]->in_mask & ~locs; k.sample_mask = k.samples > 1 ? s->blend.sample_mask & (u32)((1ull << k.samples) - 1) : s->blend.sample_mask & 1; k.a2c = s->blend.a2c;
+    VertexInputs inputs = vertex_inputs(&g->vi[k.vi], s->sh[SH_VS]->in_mask);
+    k.zero_in = inputs.missing; k.sample_mask = k.samples > 1 ? s->blend.sample_mask & (u32)((1ull << k.samples) - 1) : s->blend.sample_mask & 1; k.a2c = s->blend.a2c;
     k.wire = s->rs.wire && d->f.fillModeNonSolid; k.clamp = !s->rs.depth_clip && d->f.depthClamp; k.logic = s->blend.logic && d->f.logicOp ? (u8)(s->blend.op + 1) : 0;
     u32 live = live_mask(g), out = s->sh[SH_PS] ? s->sh[SH_PS]->out_mask : 0;
     for (int j = 0; j < k.nrt; j++) {
@@ -1464,10 +1547,16 @@ static bool pipe_bind(GCtx *g, const PKey *preview) {
             opt_count(OPT_GPU_COMMON, 0);
         }
     }
-    VkPipelineLayout lay = gfx_layout(g); u64 h = hash64(&k, sizeof k); Pipe **b = &g->pt[h & (COUNT(g->pt) - 1)], *p = *b; while (p && (p->hash != h || memcmp(&p->key, &k, sizeof k))) p = p->next;
+    VkPipelineLayout lay = gfx_layout(g, &k); if (!lay) return false;
+    u64 h = hash64(&k, sizeof k); Pipe **b = &g->pt[h & (COUNT(g->pt) - 1)], *p = *b; while (p && (p->hash != h || memcmp(&p->key, &k, sizeof k))) p = p->next;
     if (!p) { p = calloc(1, sizeof *p); if (!p) return false; p->hash = h; p->key = k; p->h = lay ? pipe_get(g, &k, lay) : VK_NULL_HANDLE; p->next = *b; *b = p; g->npipe++; }
     p->last = g->l->cur; if (!p->h) return false;
     if (preview) return true;
+    // A VS change alone may change which IA slots are fetched. A preview
+    // must never replace the binding map of the active command buffer.
+    if (g->vb_slots != inputs.slots || g->vb_zero != (inputs.missing != 0)) {
+        g->vb_slots = inputs.slots; g->vb_zero = inputs.missing != 0; g->dirty |= D_VB;
+    }
     if (p->h != g->pipe_now) { if (g->pass.so) so_stop(g); d->vkCmdBindPipeline(cb_of(g, MAIN), VK_PIPELINE_BIND_POINT_GRAPHICS, p->h); g->pipe_now = p->h; }
     if (lay != g->lay_now) { g->lay_now = lay; memset(g->set_on, 0, 4); g->dset |= 0x1f; } // layout khác thì mọi set coi như chưa gắn
     return true;
@@ -1475,6 +1564,7 @@ static bool pipe_bind(GCtx *g, const PKey *preview) {
 
 // ---- descriptor ----
 typedef union { VkDescriptorImageInfo i; VkDescriptorBufferInfo b; VkBufferView t; u64 raw[3]; } DInfo;
+_Static_assert(sizeof(DInfo) == sizeof(VkDescriptorImageInfo) && sizeof(DInfo) == sizeof(VkDescriptorBufferInfo), "descriptor array stride");
 static const VkImageViewType dim_view[] = { [DIM_1D] = VK_IMAGE_VIEW_TYPE_1D, [DIM_1DA] = VK_IMAGE_VIEW_TYPE_1D_ARRAY, [DIM_2D] = VK_IMAGE_VIEW_TYPE_2D, [DIM_2DA] = VK_IMAGE_VIEW_TYPE_2D_ARRAY, [DIM_2DMS] = VK_IMAGE_VIEW_TYPE_2D, [DIM_2DMSA] = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
     [DIM_3D] = VK_IMAGE_VIEW_TYPE_3D, [DIM_CUBE] = VK_IMAGE_VIEW_TYPE_CUBE, [DIM_CUBEA] = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY };
 static VkDescriptorSet set_alloc(GCtx *g, VkDescriptorSetLayout dsl) {
@@ -1569,13 +1659,21 @@ static void view_use(GCtx *g, GView *v, int stage, bool uav, bool writes) {
     if (t->subs == 1 && stage != SH_CS && g->pass.open && t->uav_pass == g->pass.id && t->o.main == g->l->cur) return;
     tex_use(g, t, v->v.mip, 1, v->v.layer, v->v.layers, VK_IMAGE_LAYOUT_GENERAL, st, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT, true, MAIN); t->uav_pass = g->pass.id + !g->pass.open;
 }
+static GView *stage_view(GCtx *g, int stage, const Bind *b, int j) {
+    if (b->cls == RES_VS_BUFFER)
+        return stage == SH_CS && g->vs_buffers ? g->vs_buffers[j] : NULL;
+    return b->cls == RES_UAV ? uav_of(g, stage)[j] : g->s.srv[stage][j];
+}
+static bool storage_write(const Bind *b) {
+    return b->cls == RES_UAV || (b->cls == RES_VS_BUFFER && b->written);
+}
 static void stage_use(GCtx *g, int s) { // rào chắn cho mọi thứ shader tầng s đọc ghi. UAV trước, để biết SRV nào đụng nó
     const GShader *h = g->s.sh[s]; if (!h) return;
     for (int uav = 1; uav >= 0; uav--) for (int k = 0; k < h->nb; k++) {
-        const Bind *b = &h->b[k]; if (b->cls == RES_SAMPLER || b->cls == RES_LEAN || b->counter || (b->cls == RES_UAV) != uav) continue;
+        const Bind *b = &h->b[k]; if (b->cls == RES_SAMPLER || b->cls == RES_LEAN || b->counter || storage_write(b) != uav) continue;
         for (int j = b->reg; j < b->reg + b->count; j++) {
             if (b->cls == RES_CBV) { GBuf *c = g->s.cb[s][j].b; if (c) buf_use(g, c, stage_pipe(s), A_SHREAD, false, MAIN); }
-            else { GView *v = uav ? uav_of(g, s)[j] : g->s.srv[s][j]; if (v) view_use(g, v, s, uav, uav && (b->written || h->b[k].dim != DIM_TBUF)); }
+            else { GView *v = stage_view(g, s, b, j); if (v) view_use(g, v, s, uav, uav && (b->written || h->b[k].dim != DIM_TBUF)); }
         }
     }
 }
@@ -1590,10 +1688,10 @@ static void lean_info(GCtx *g, int s, DInfo *o) { // UAV nào bắt đầu ở c
     }
     buf_info(o, g->lean.h, g->lean.at, sizeof t);
 }
-static u32 stage_gather(GCtx *g, int s, DInfo *in, VkWriteDescriptorSet *w, u32 *nw, u32 n, u32 *dyn, u32 *nd) {
+static u32 stage_gather(GCtx *g, int s, DInfo *in, u32 n, u32 *dyn, u32 *nd) {
     const GShader *h = g->s.sh[s]; Dev *d = g->d; if (!h) return n;
     for (int k = 0; k < h->nb; k++) {
-        const Bind *b = &h->b[k]; u32 first = n;
+        const Bind *b = &h->b[k];
         for (int j = b->reg; j < b->reg + b->count; j++) {
             DInfo *o = &in[n++]; memset(o, 0, sizeof *o);
             switch (b->cls) {
@@ -1601,12 +1699,14 @@ static u32 stage_gather(GCtx *g, int s, DInfo *in, VkWriteDescriptorSet *w, u32 
                 const CbBind *c = &g->s.cb[s][j]; u64 lim = b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? 1u << 30 : d->props.limits.maxUniformBufferRange;
                 if (!c->b || c->off >= c->b->size) { buf_info(o, g->zero->h, 0, 65536 < lim ? 65536 : lim); if (b->dyn) dyn[(*nd)++] = 0; break; }
                 u64 z = ALIGN(MIN(c->size ? c->size : c->b->size, c->b->size - c->off), 16); z = MIN(MIN(z, lim), MAX(b->size, 1u) * 16ull);
-                if (b->dyn) { buf_info(o, c->b->h, 0, z); dyn[(*nd)++] = (u32)(c->b->off + c->off); } else buf_info(o, c->b->h, c->b->off + c->off, z);
+                u64 off = c->b->off + c->off;
+                if (b->dyn) { dyn[(*nd)++] = (u32)off; off -= (u32)off; }
+                buf_info(o, c->b->h, off, z);
                 break; }
             case RES_LEAN: lean_info(g, s, o); break;
             case RES_SAMPLER: { GSamp *m = g->s.samp[s][j] ? g->s.samp[s][j] : g->nil_samp; o->i.sampler = m->h; mark(g, &m->o, true); break; }
             default: {
-                bool uav = b->cls == RES_UAV; GView *v = uav ? uav_of(g, s)[j] : g->s.srv[s][j];
+                bool uav = storage_write(b); GView *v = stage_view(g, s, b, j);
                 if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
                     if (b->counter) { if (v && v->v.counter) buf_info(o, v->v.counter->h, v->v.counter->off + v->v.counter_off, 4); else buf_info(o, g->zero->h, 65536, 4); }
                     else if (v && v->v.buf && v->fix && !uav) buf_info(o, v->fix->h, v->fix->off, v->fix->size);
@@ -1624,18 +1724,28 @@ static u32 stage_gather(GCtx *g, int s, DInfo *in, VkWriteDescriptorSet *w, u32 
                 } }
             }
         }
-        bool texel = b->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || b->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
-        for (u32 e = 1; texel && e < b->count; e++) w[(*nw)++] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = b->binding, .dstArrayElement = e, .descriptorCount = 1, .descriptorType = b->type, .pTexelBufferView = &in[first + e].t };
-        VkWriteDescriptorSet *q = &w[(*nw)++]; *q = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = b->binding, .descriptorCount = texel ? 1 : b->count, .descriptorType = b->type };
-        q->pImageInfo = &in[first].i; q->pBufferInfo = &in[first].b; q->pTexelBufferView = &in[first].t;
     }
     return n;
 }
+// A cache hit only needs descriptor contents and dynamic offsets. Build Vulkan
+// writes on a miss, in the same stage and array order as stage_gather.
+static u32 stage_writes(const GShader *h, const DInfo *in, u32 *at, VkWriteDescriptorSet *w, u32 nw, VkDescriptorSet dst) {
+    if (!h) return nw;
+    for (int k = 0; k < h->nb; k++) {
+        const Bind *b = &h->b[k]; u32 first = *at; *at += b->count;
+        bool texel = b->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || b->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        for (u32 e = 1; texel && e < b->count; e++) w[nw++] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dst, .dstBinding = b->binding, .dstArrayElement = e, .descriptorCount = 1, .descriptorType = b->type, .pTexelBufferView = &in[first + e].t };
+        VkWriteDescriptorSet *q = &w[nw++]; *q = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dst, .dstBinding = b->binding, .descriptorCount = texel ? 1 : b->count, .descriptorType = b->type };
+        q->pImageInfo = &in[first].i; q->pBufferInfo = &in[first].b; q->pTexelBufferView = &in[first].t;
+    }
+    return nw;
+}
 static bool set_bind(GCtx *g, int set, int s0, int s1, VkPipelineLayout lay) { // set: 0..3 đồ hoạ, 4 compute
-    DInfo in[SLOTS * 2 + 2]; VkWriteDescriptorSet w[SLOTS * 2 + 2]; u32 nw = 0, nd = 0, dyn[16], n; Dev *d = g->d; memset(dyn, 0, sizeof dyn);
-    n = stage_gather(g, s0, in, w, &nw, 0, dyn, &nd); if (s1 >= 0) n = stage_gather(g, s1, in, w, &nw, n, dyn, &nd);
+    DInfo in[SLOTS * 2 + 2]; u32 nd = 0, dyn[16], n; Dev *d = g->d; memset(dyn, 0, sizeof dyn);
+    n = stage_gather(g, s0, in, 0, dyn, &nd); if (s1 >= 0) n = stage_gather(g, s1, in, n, dyn, &nd);
     if (!n) return true;
     VkDescriptorSetLayout dsl; if (s1 >= 0 && g->s.sh[s0]->nb && g->s.sh[s1]->nb) { VkDescriptorSetLayoutBinding lb[SLOTS * 2 + 2]; dsl = dsl_get(d, lb, bind_list(g->s.sh[s1], lb, bind_list(g->s.sh[s0], lb, 0))); } else dsl = g->s.sh[s0]->nb || s1 < 0 ? g->s.sh[s0]->dsl : g->s.sh[s1]->dsl;
+    if (!dsl) return false;
     u64 key = hash64(in, n * sizeof *in) ^ (hash64(&dsl, sizeof dsl) * 3); key += !key;
     if (g->set_key[set] != key || !g->set_h[set]) {
         Batch *b = &g->b[g->bi]; VkDescriptorSet h = VK_NULL_HANDLE; // trong một lô, cùng nội dung thì dùng lại set cũ
@@ -1647,7 +1757,9 @@ static bool set_bind(GCtx *g, int set, int s0, int s1, VkPipelineLayout lay) { /
         if (b->skey[j & (b->scap - 1)]) h = b->sval[j & (b->scap - 1)];
         else {
             h = set_alloc(g, dsl); if (!h) return false;
-            for (u32 k = 0; k < nw; k++) w[k].dstSet = h;
+            VkWriteDescriptorSet w[SLOTS * 2 + 2]; u32 at = 0;
+            u32 nw = stage_writes(g->s.sh[s0], in, &at, w, 0, h);
+            if (s1 >= 0) nw = stage_writes(g->s.sh[s1], in, &at, w, nw, h);
             d->vkUpdateDescriptorSets(d->h, nw, w, 0, NULL); g->st.sets++; b->skey[j & (b->scap - 1)] = key; b->sval[j & (b->scap - 1)] = h; b->sn++;
         }
         g->set_key[set] = key; g->set_h[set] = h; g->set_on[set] = false;
@@ -1793,7 +1905,7 @@ void gfx_input(GCtx *g, const GAttr *a, int n) {
     n = n < 0 ? 0 : MIN(n, NATTR); if (g->rec) { Op *o = rec(g, OP_INPUT, (size_t)n * sizeof *a); o->n = n; memcpy(o + 1, a, (size_t)n * sizeof *a); return; }
     if (n == g->s.nattr && (!n || !memcmp(g->s.attr, a, (size_t)n * sizeof *a))) return;
     memset(g->s.attr, 0, sizeof g->s.attr); if (n) memcpy(g->s.attr, a, (size_t)n * sizeof *a);
-    g->s.nattr = n; g->vi_dirty = true; g->dirty |= D_PIPE | D_VB;
+    g->s.nattr = n; g->vi_dirty = true; g->dirty |= D_PIPE;
 }
 void gfx_vbuf(GCtx *g, u32 slot, GBuf *b, u64 off, u32 stride) {
     if (g->rec) { Op *o = rec(g, OP_VBUF, 0); o->u[0] = slot; o->u[1] = stride; o->p[0] = keep(g, b); o->q[0] = off; return; }
@@ -1871,6 +1983,16 @@ static void dynamic_state(GCtx *g) {
             if (none) { q = (VkViewport){ 0, 0, 1, 1, 0, 1 }; }
             v[k] = (VkViewport){ q.x, q.y + q.height, q.width, -q.height, MAX(0.0f, MIN(q.minDepth, 1.0f)), MAX(0.0f, MIN(q.maxDepth, 1.0f)) }; // lật trục y, như Direct3D
             i64 x0 = 0, y0 = 0, x1 = W, y1 = H; if (s->rs.scissor) { VkRect2D c = (int)k < s->nsc ? s->sc[k] : (VkRect2D){ 0 }; x0 = MAX(x0, c.offset.x); y0 = MAX(y0, c.offset.y); x1 = MIN(x1, (i64)c.offset.x + c.extent.width); y1 = MIN(y1, (i64)c.offset.y + c.extent.height); }
+            // A smaller UAV-only viewport can reuse a larger open pass.
+            // Clamp each viewport separately even when the explicit scissor
+            // covers the previous render area.
+            if (!s->nrt && !s->ds && x1 > x0 && y1 > y0) {
+                u32 left = viewport_bound(q.x, g->pass.w);
+                u32 top = viewport_bound(q.y, g->pass.h);
+                x0 = MAX(x0, left); y0 = MAX(y0, top);
+                x1 = viewport_bound(q.x + q.width, (u32)x1);
+                y1 = viewport_bound(q.y + q.height, (u32)y1);
+            }
             if (none || x1 <= x0 || y1 <= y0) x0 = y0 = x1 = y1 = 0;
             r[k] = (VkRect2D){ { (i32)x0, (i32)y0 }, { (u32)(x1 - x0), (u32)(y1 - y0) } };
         }
@@ -1896,13 +2018,15 @@ static void dynamic_state(GCtx *g) {
     }
     if (m & D_VB) {
         VkBuffer h[NVB]; VkDeviceSize off[NVB], size[NVB], st[NVB]; u32 top = 0;
-        for (int k = 0; k < NVB; k++) {
-            VbBind *v = &s->vb[k]; bool ok = k < NVB - 1 && v->b && v->off < v->b->size; if (ok) top = (u32)k + 1;
+        for (u32 bits = g->vb_slots; bits; bits &= bits - 1) {
+            VbBind *v = &s->vb[__builtin_ctz(bits)]; bool ok = v->b && v->off < v->b->size;
+            u32 k = top++;
             h[k] = ok ? v->b->h : g->zero->h; off[k] = ok ? v->b->off + v->off : 0; size[k] = ok ? v->b->size - v->off : 65536; st[k] = ok ? v->stride : 0;
         }
-        for (int k = 0; k < s->nattr; k++) if (s->attr[k].slot < NVB - 1) top = MAX(top, s->attr[k].slot + 1);
+        if (g->vb_zero && top < NVB) {
+            h[top] = g->zero->h; off[top] = 0; size[top] = 65536; st[top] = 0; top++;
+        }
         if (top) d->vkCmdBindVertexBuffers2(cb, 0, top, h, off, size, st);
-        d->vkCmdBindVertexBuffers2(cb, NVB - 1, 1, &g->zero->h, &off[NVB - 1], &size[NVB - 1], &st[NVB - 1]);
     }
     g->dirty &= D_IB | D_PIPE | D_TARGETS;
 }
@@ -1912,14 +2036,14 @@ static void remark(GCtx *g, GBuf *ind) { // pass bị cắt giữa lúc chuẩn 
             const Bind *b = &h->b[k]; if (b->cls == RES_SAMPLER || b->cls == RES_LEAN || b->counter) continue;
             for (int j = b->reg; j < b->reg + b->count; j++) {
                 if (b->cls == RES_CBV) { GBuf *c = g->s.cb[s][j].b; if (c) mark(g, &c->o, true); continue; }
-                GView *v = b->cls == RES_UAV ? g->s.uav[0][j] : g->s.srv[s][j]; if (!v) continue;
+                GView *v = stage_view(g, s, b, j); if (!v) continue;
                 if (v->v.buf) mark(g, &v->v.buf->o, true); else mark(g, &v->v.tex->o, true);
                 if (v->fix) mark(g, &v->fix->o, true);
                 if (v->v.counter && b->cls == RES_UAV) mark(g, &v->v.counter->o, true);
             }
         }
     }
-    for (int k = 0; k < NVB - 1; k++) if (g->s.vb[k].b) mark(g, &g->s.vb[k].b->o, true);
+    for (int k = 0; k < NVB; k++) if (g->s.vb[k].b) mark(g, &g->s.vb[k].b->o, true);
     for (int k = 0; k < g->s.nso; k++) if (g->s.so[k]) { mark(g, &g->s.so[k]->o, true); if (g->s.so[k]->so_count) mark(g, &g->s.so[k]->so_count->o, true); }
     if (g->s.ib) mark(g, &g->s.ib->o, true);
     if (ind) mark(g, &ind->o, true);
@@ -1944,7 +2068,7 @@ static bool draw_ready(GCtx *g, bool indexed, GBuf *ind) {
     g->draw_id++; g->dres |= (u8)g->dset;
     if (g->dres & 0x1f) { u8 m = g->dres & 0x1f; if (m >> SH_PS & 1) stage_use(g, SH_PS); for (int k = 0; k < SH_PS; k++) if (m >> k & 1) stage_use(g, k); }
     if (g->vres || (g->dirty & (D_VB | D_IB))) {
-        for (int k = 0; k < NVB - 1; k++) if (s->vb[k].b) buf_use(g, s->vb[k].b, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT, false, MAIN);
+        for (int k = 0; k < NVB; k++) if (s->vb[k].b) buf_use(g, s->vb[k].b, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT, false, MAIN);
         if (s->ib) buf_use(g, s->ib, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, VK_ACCESS_2_INDEX_READ_BIT, false, MAIN);
     }
     if (ind) buf_use(g, ind, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, false, MAIN);
@@ -2099,8 +2223,39 @@ static void so_draw(GCtx *g, u32 n, u32 inst, u32 first, u32 first_inst, bool in
 }
 // Replay dispatch uses 64 lanes per workgroup. The translator guards tail lanes.
 static bool dispatch_ready(GCtx *g, GBuf *ind);
-// Reuse a 52-byte GPU-only draw/dispatch record per immediate context. stage_use +
+// Reuse one GPU-only draw/dispatch record per immediate context. stage_use +
 // dispatch_ready cover RAW and WAR ordering for both shader and indirect reads.
+enum { VS_STRIP_DRAW = 13 * 4, VS_STRIP_SUM = 18 * 4, VS_ARGS_BYTES = 21 * 4 };
+// The indirect compute VS places restart indices at word 1 << 22 (d3d_sm5.c).
+// A direct draw computes the offset from its actual vertex and instance counts.
+enum { VS_INDIRECT_POS_BYTES = 16u << 20, VS_DIRECT_SCRATCH_BYTES = 64u << 20 };
+// nt_d3d11 queries this once per device. dev_get() already selects a queue
+// family supporting both graphics and compute. Replay runs in the same
+// command stream, without a CPU readback or a second queue.
+bool gfx_replay_supported(const Dev *d) {
+    if (!d || !d->h || !d->queue || !d->vkCreateShaderModule ||
+        !d->vkCreateComputePipelines || !d->vkCreateGraphicsPipelines ||
+        !d->vkCmdDispatch || !d->vkCmdDispatchIndirect ||
+        !d->vkCmdDrawIndirect || !d->vkCmdDrawIndexedIndirect ||
+        !d->vkCmdPipelineBarrier2 || !d->vkCmdPushConstants) return false;
+    const VkPhysicalDeviceLimits *l=&d->props.limits;
+    // u0..u63 can all be structured buffers with independent counters.
+    // Reserve the VS inputs, output, indirect args, index, metadata and
+    // optional misaligned-view table outside all public register ranges.
+    const u32 storage=NSRV + 2u*NUAV + VS_BUF_COUNT + (u32)gfx_lean(d);
+    return l->maxComputeWorkGroupInvocations>=64 &&
+           l->maxComputeWorkGroupSize[0]>=64 &&
+           l->maxComputeWorkGroupCount[0]>=65535 &&
+           l->maxComputeWorkGroupCount[1]>=65535 &&
+           l->maxComputeWorkGroupCount[2]>=32 &&
+           l->maxComputeSharedMemorySize>=64*5*sizeof(u32) &&
+           l->maxPushConstantsSize>=16*(1+VS_FETCH_INLINE) &&
+           l->maxBoundDescriptorSets>=4 &&
+           l->maxPerStageDescriptorStorageBuffers>=storage &&
+           l->maxDescriptorSetStorageBuffers>=storage &&
+           l->maxPerStageResources>=storage+NCB+NSAMP &&
+           l->maxStorageBufferRange>=VS_DIRECT_SCRATCH_BYTES;
+}
 static bool vs_prepare_args(GCtx *g, GBuf *args, u64 off, u32 capacity) {
     static u32 code[] =
 #include "d3d_vs_args.inc"
@@ -2118,9 +2273,9 @@ static bool vs_prepare_args(GCtx *g, GBuf *args, u64 off, u32 capacity) {
         if (!g->vs_convert) return false;
     }
     if (!g->vs_args) {
-        GBuf *scratch = gbuf_new(g->d, 52, G_INDIRECT | G_UAV | G_SRV, G_DEFAULT, NULL);
+        GBuf *scratch = gbuf_new(g->d, VS_ARGS_BYTES, G_INDIRECT | G_UAV | G_SRV, G_DEFAULT, NULL);
         if (!scratch) return false;
-        g->vs_args = gview_new(g->d, &(GViewDesc){ .buf = scratch, .size = 52 }, G_UAV | G_SRV);
+        g->vs_args = gview_new(g->d, &(GViewDesc){ .buf = scratch, .size = VS_ARGS_BYTES }, G_UAV | G_SRV);
         drop(scratch);
         if (!g->vs_args) return false;
     }
@@ -2135,7 +2290,7 @@ static bool vs_prepare_args(GCtx *g, GBuf *args, u64 off, u32 capacity) {
     g->dset |= 1u << SH_CS;
     bool ok = dispatch_ready(g, NULL);
     if (ok) {
-        u32 pc[] = { (u32)(off / 4), capacity, (1u << 20) / (1u + s->sh[SH_VS]->vs_attr) };
+        u32 pc[] = { (u32)(off / 4), capacity, VS_INDIRECT_POS_BYTES / (16u * (1u + s->sh[SH_VS]->vs_attr)) };
         VkCommandBuffer cb = cb_of(g, MAIN);
         g->d->vkCmdPushConstants(cb, g->cs_lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
         g->d->vkCmdDispatch(cb, 1, 1, 1);
@@ -2148,10 +2303,8 @@ static bool vs_prepare_args(GCtx *g, GBuf *args, u64 off, u32 capacity) {
     drop(input);
     return ok;
 }
-// SV_VertexID is relative to BaseVertex, SV_InstanceID to FirstInstance.
-// IA has no vertex attributes in this subset, so only startIndex affects the IDs.
-static bool vs_prepare_positions(GCtx *g, u64 bytes, bool indirect) {
-    if (bytes > g->d->props.limits.maxStorageBufferRange || bytes > (16u << 20)) return false;
+bool spv_version(u32 **code, size_t *words, u32 ver); // d3d_spvopt.c
+static bool vs_prepare_positions(GCtx *g, u64 bytes, bool indirect, GShader **replay) {
     static u32 code0[] =
 #include "d3d_vs_replay.inc"
     ;
@@ -2214,21 +2367,56 @@ static bool vs_prepare_positions(GCtx *g, u64 bytes, bool indirect) {
         { code14, COUNT(code14) },
         { code15, COUNT(code15) },
     };
+    const VsReplayLayout *l=&g->s.sh[SH_VS]->vs_layout;
     int variant = indirect + 2 * g->s.sh[SH_VS]->vs_attr;
-    if (variant >= COUNT(variants)) return false;
-    if (!g->vs_replay[variant]) {
+    bool fast=variant<COUNT(variants) && !l->position && !l->count[0] && !l->count[1] &&
+              l->mask==((2u<<g->s.sh[SH_VS]->vs_attr)-1u);
+    *replay=fast?g->vs_replay[variant]:NULL;
+    if (!fast) for (int i=0;i<COUNT(g->vs_links);i++) {
+        if (g->vs_links[i].shader && g->vs_links[i].indirect==indirect &&
+            !memcmp(l,&g->vs_links[i].layout,sizeof *l)) {
+            *replay=g->vs_links[i].shader;
+            break;
+        }
+    }
+    if (!*replay) {
         ShRes bindings[] = {
             { .cls = RES_SRV, .dim = DIM_RAW, .count = 1, .read = 1 },
             { .cls = RES_SRV, .dim = DIM_RAW, .count = 1, .read = 1, .reg = 1 }
         };
-        Shader sh = { .code = variants[variant].code,
-            .words = variants[variant].words, .stage = SH_VS,
-            .res = bindings, .res_n = indirect ? 2 : 1 };
-        g->vs_replay[variant] = shader_create(g->d, &sh, !indirect);
-        if (!g->vs_replay[variant]) return false;
+        Shader sh = { .stage = SH_VS, .res = bindings, .res_n = indirect ? 2 : 1 };
+        if (fast) {
+            sh.code=variants[variant].code;
+            sh.words=variants[variant].words;
+        } else {
+            sh.code=vs_replay_code(l,indirect,&sh.words);
+            if (!sh.code) return false;
+            // vs_replay_code emits SPIR-V 1.6, including storage buffers
+            // in OpEntryPoint. Use the same downgrade as the writer DXBC
+            // on Vulkan 1.1/1.2. The prebuilt fast variants use SPIR-V 1.0.
+            if (g->d->api<VK_API_VERSION_1_3) {
+                ShOpts opts={0};
+                gfx_opts(g->d,&opts);
+                if (!spv_version(&sh.code,&sh.words,opts.spec[7])) {
+                    free(sh.code);
+                    return false;
+                }
+            }
+        }
+        *replay=shader_create(g->d,&sh,!indirect);
+        if (!fast) free(sh.code);
+        if (!*replay) return false;
+        if (fast) g->vs_replay[variant]=*replay;
+        else {
+            unsigned k=g->vs_link_next++%COUNT(g->vs_links);
+            drop(g->vs_links[k].shader);
+            g->vs_links[k].shader=*replay;
+            g->vs_links[k].indirect=indirect;
+            g->vs_links[k].layout=*l;
+        }
     }
     if (g->vs_positions && g->vs_positions->v.size >= bytes) return true;
-    GBuf *b = gbuf_new(g->d, bytes, G_UAV | G_SRV, G_DEFAULT, NULL);
+    GBuf *b = gbuf_new(g->d, bytes, G_UAV | G_SRV | G_INDEX, G_DEFAULT, NULL);
     if (!b) return false;
     GView *v = gview_new(g->d, &(GViewDesc){ .buf = b, .size = bytes }, G_UAV | G_SRV);
     drop(b);
@@ -2316,7 +2504,8 @@ static GView *vs_fetch_view(GCtx *g,GShader *vs,int f,u32 *pc,GView **prior) {
     };
     for (int k=0;k<s->nattr;k++) {
         GAttr a=s->attr[k];
-        if (a.loc!=vs->fetch_reg[f] || a.slot>=NVB-1) continue;
+        if (a.loc!=vs->fetch_reg[f]) continue;
+        if (a.slot>=NVB) return NULL;
         VbBind vb=s->vb[a.slot];
         // Unbound and wholly out-of-range streams supply zeroes. A zero
         // record count masks every component, including the implicit W.
@@ -2353,12 +2542,16 @@ static GView *vs_fetch_view(GCtx *g,GShader *vs,int f,u32 *pc,GView **prior) {
                     return hold(prior[prev]);
             return gview_new(g->d,&(GViewDesc){.buf=vb.b,.size=vb.b->size},G_SRV);
         }
+        return NULL;
     }
-    return NULL;
+    // Match vertex_inputs(): an absent IA element is an all-zero register.
+    // The zero record count also suppresses implicit .w = 1. A matching
+    // element with an unsupported format must still fail, never read zero.
+    return gview_new(g->d,&(GViewDesc){.buf=g->zero,.size=16},G_SRV);
 }
 static void vs_uav_draw(GCtx *g, u32 n, u32 inst, bool indexed, u32 first, GBuf *args, u64 arg_off, u32 base, u32 first_inst) {
     State *s = &g->s;
-    // Packed PC[1]: index stride [0..2], vertex count [3..24], YZ padding [25..29].
+    // Packed PC[1]: restart [0], index stride [1..2], vertex count [3..24], YZ padding [25..29].
     // All three dimensions stay within Vulkan's portable 65535-group limit.
     u32 groups_z=inst>65535u ? 32u : 1u;
     if (n>65535u*64u || inst>65535u*32u) {
@@ -2366,36 +2559,62 @@ static void vs_uav_draw(GCtx *g, u32 n, u32 inst, bool indexed, u32 first, GBuf 
         return;
     }
     u32 groups_y=(inst+groups_z-1u)/groups_z;
-    int slot = (int)s->sh[SH_VS]->vs_replay_slot_plus_one - 1;
+    GShader *replay=NULL;
+    bool has_output = s->sh[SH_VS]->vs_has_output;
     bool dispatched = false;
     bool tess = s->sh[SH_HS] && s->sh[SH_DS] && s->topo==VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
     bool chained = tess || s->sh[SH_GS];
+    bool cut_stream=false;
+    u64 position_bytes=0;
     if (!n || !inst || s->nso || g->dead ||
         (!tess && (s->sh[SH_HS] || s->sh[SH_DS])) ||
-        (chained && (slot<0 || gshader_is_so(s->sh[SH_GS])))) return;
-    if (slot >= 0) {
-        // Expanded indices cannot represent primitive restart markers.
-        bool strip = s->topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || s->topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        (chained && (!has_output || gshader_is_so(s->sh[SH_GS])))) return;
+    if (has_output) {
+        // Keep adjacency vertices in the original order. The raster pipeline
+        // assembles adjacency and advances triangle strips by two vertices.
+        bool adjacent = s->topo >= VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY &&
+                        s->topo <= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
+        bool strip = s->topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+                     s->topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                     s->topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
+                     s->topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
         u32 attr = s->sh[SH_VS]->vs_attr;
-        // Arrayed SM5 inputs use location zero for position and 1..7
-        // for the float4 records emitted by the replay vertex module.
-        // Check the immediate consumer, not the final pixel interface.
-        if (chained) {
-            GShader *next = s->sh[tess ? SH_HS : SH_GS];
-            if (next->in_mask & ~((2u << attr) - 1u)) {
-                fprintf(stderr,"vigil: replay missing input registers mask=%x attrs=%u\n",next->in_mask,attr);
-                return;
-            }
+        cut_stream=strip && indexed && s->restart;
+        // n and inst passed the dispatch limits above, and attr is at most 31.
+        // Keep the whole primitive stream together, including strip cuts, so
+        // replay needs neither overlapping vertices nor duplicated UAV writes.
+        u32 stride=16u*(1u+attr);
+        position_bytes=args ? VS_INDIRECT_POS_BYTES : (u64)n*inst*stride;
+        u32 cuts=cut_stream ? (args ? VS_INDIRECT_POS_BYTES/stride : n) : 0;
+        u64 scratch=position_bytes+(u64)cuts*sizeof(u32);
+        u32 limit=MIN(VS_DIRECT_SCRATCH_BYTES,g->d->props.limits.maxStorageBufferRange);
+        if (scratch>limit) {
+            char reason[112];
+            snprintf(reason,sizeof reason,"vertex replay needs %llu bytes, limit %u",(unsigned long long)scratch,limit);
+            replay_reject(reason);
+            return;
         }
-        GShader *ps = s->sh[SH_PS];
-        if (!chained && ps && ps->in_mask) {
-            if (ps->in_mask & ~((2u << attr) - 2u)) return;
-            for (u32 k = 1; k <= attr; ++k)
-                if ((ps->in_mask & (1u << k)) && ps->in_type[k] != 3) return;
+        // Kiểm tra vị trí DXBC thật, kể cả khi có lỗ giữa các thanh ghi.
+        const VsReplayLayout *layout=&s->sh[SH_VS]->vs_layout;
+        GShader *next=s->sh[tess?SH_HS:chained?SH_GS:SH_PS];
+        if (next) {
+            u32 mask=layout->mask;
+            if (!chained) mask&=~(1u<<layout->position);
+            if (next->in_mask & ~mask) { replay_reject("missing vertex output"); return; }
+            for (u32 bits=next->in_mask;bits;bits&=bits-1)
+                if (next->in_type[__builtin_ctz(bits)]!=3) { replay_reject("vertex output type"); return; }
         }
-        if ((!tess && (strip ? indexed && s->restart : (s->topo != VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
-             s->topo != VK_PRIMITIVE_TOPOLOGY_LINE_LIST && s->topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST))) ||
-            !vs_prepare_positions(g, args ? (16u << 20) : (u64)n * inst * 16 * (1 + attr), args != NULL)) return;
+        if (!tess && !strip && !adjacent && s->topo != VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
+            s->topo != VK_PRIMITIVE_TOPOLOGY_LINE_LIST && s->topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
+            replay_reject("unsupported vertex replay topology");
+            return;
+        }
+        if (!vs_prepare_positions(g,scratch,args!=NULL,&replay)) {
+            char reason[112];
+            snprintf(reason,sizeof reason,"vertex replay setup failed for %llu bytes",(unsigned long long)scratch);
+            replay_reject(reason);
+            return;
+        }
     } else if (s->topo != VK_PRIMITIVE_TOPOLOGY_POINT_LIST || s->sh[SH_PS] || s->nrt || s->ds) return;
     GView *index = NULL;
     u32 pc[4+4*VS_FETCH_MAX] = { 0, 0, base, first_inst };
@@ -2414,12 +2633,13 @@ static void vs_uav_draw(GCtx *g, u32 n, u32 inst, bool indexed, u32 first, GBuf 
     if (args) {
         u32 capacity = indexed ? (u32)((s->ib->size - pc[0]) / pc[1]) : 0x7fffffffu;
         if (indexed && capacity >= 0x7fffffffu) { drop(index); return; }
-        if (slot >= 0) capacity |= 0x80000000u;
+        if (has_output) capacity |= 0x80000000u;
         if (!vs_prepare_args(g, args, arg_off, capacity)) { drop(index); return; }
         ind = g->vs_args->v.buf;
     } else {
         pc[1]|=(n<<3)|((groups_y*groups_z-inst)<<25);
     }
+    if (cut_stream) pc[1]|=1u; // Only after computing the source IB capacity.
     GView *fetch[VS_FETCH_MAX]={0};
     GShader *writer=s->sh[SH_VS];
     for (int f=0;f<writer->fetch_n;f++) {
@@ -2453,19 +2673,22 @@ static void vs_uav_draw(GCtx *g, u32 n, u32 inst, bool indexed, u32 first, GBuf 
     memcpy(s->samp[SH_CS], s->samp[SH_VS], sizeof samp);
     memcpy(s->uav[1], s->uav[0], sizeof uav);
     g->dset |= 1u << SH_CS;
-    if (wide) s->srv[SH_CS][writer->fetch_meta_slot]=g->vs_fetch_meta;
-    for (int f=0;f<writer->fetch_n;f++) s->srv[SH_CS][writer->fetch_slot[f]]=fetch[f];
-    s->srv[SH_CS][s->sh[SH_VS]->vs_ib_slot] = index;
-    s->srv[SH_CS][s->sh[SH_VS]->vs_args_slot] = ind ? g->vs_args : NULL;
-    if (slot >= 0) s->uav[1][slot] = g->vs_positions;
+    // Private descriptors live until recording this compute dispatch finishes.
+    GView *internal[VS_BUF_COUNT] = {
+        [VS_BUF_OUT] = has_output ? g->vs_positions : NULL,
+        [VS_BUF_ARGS] = ind ? g->vs_args : NULL,
+        [VS_BUF_IB] = index,
+        [VS_BUF_META] = wide ? g->vs_fetch_meta : NULL,
+    };
+    for (int f=0; f<writer->fetch_n; ++f) internal[VS_BUF_FETCH+f]=fetch[f];
+    g->vs_buffers=internal;
     AtomicPlan plan={0};
     bool ready=true;
-    if (slot>=0) {
+    if (has_output) {
         // The direct and GPU-generated paths share validation. Neither this
         // preview nor the argument converter writes to application UAVs.
-        GShader *replay=g->vs_replay[(ind!=NULL)+2*writer->vs_attr];
         if (!raster_prepare(g,replay)) ready=replay_reject("preflight: raster pipeline");
-        else if (chained && !atomic_prepare(g,&plan,n,inst,ind,0,false,0))
+        else if (chained && !atomic_prepare(g,&plan,n,inst,ind,cut_stream && ind ? VS_STRIP_SUM : 0,cut_stream,first))
             ready=replay_reject("preflight: downstream UAV chain");
     }
     if (ready && !dispatch_ready(g, ind)) ready=replay_reject("preflight: vertex compute");
@@ -2478,6 +2701,7 @@ static void vs_uav_draw(GCtx *g, u32 n, u32 inst, bool indexed, u32 first, GBuf 
         sub_dispatch(ind ? 0 : n, ind ? 0 : inst, ind ? 0 : 1);
         seg_end(g, SEG_STAT);
     }
+    g->vs_buffers=NULL;
     drop(index);
     for (int f=0;f<writer->fetch_n;f++) drop(fetch[f]);
     s->sh[SH_CS] = cs;
@@ -2487,29 +2711,48 @@ static void vs_uav_draw(GCtx *g, u32 n, u32 inst, bool indexed, u32 first, GBuf 
     memcpy(s->uav[1], uav, sizeof uav);
     g->dset |= 1u << SH_CS;
     g->dres |= 0x3f;
-    if (slot >= 0 && dispatched) {
+    if (has_output && dispatched) {
         // Normal descriptor tracking handles compute-write to vertex-read and reuse.
         GShader *vs = s->sh[SH_VS];
         GView *saved = s->srv[SH_VS][0];
         GView *saved_args = s->srv[SH_VS][1];
         if (ind) s->srv[SH_VS][1] = g->vs_args;
-        s->sh[SH_VS] = g->vs_replay[(ind != NULL) + 2 * vs->vs_attr];
+        s->sh[SH_VS] = replay;
         s->srv[SH_VS][0] = g->vs_positions;
         g->dirty |= D_PIPE;
         g->dset |= 1u << SH_VS;
         // The converter zeros invalid or over-budget draws. Downstream
         // reductions must use those same counts, not the original request.
-        // Indexed strips with restart are rejected before replay above.
-        if (atomic_execute(g,&plan) && draw_ready(g, false, ind)) {
+        // Reductions consume the original indices. Raster consumes ordinal
+        // indices and restart markers generated alongside the positions.
+        GBuf *saved_ib=s->ib;
+        u64 saved_off=s->ib_off;
+        VkIndexType saved_type=s->ib_type;
+        bool reduced=atomic_execute(g,&plan);
+        if (cut_stream) {
+            s->ib=g->vs_positions->v.buf;
+            s->ib_off=position_bytes;
+            s->ib_type=VK_INDEX_TYPE_UINT32;
+            g->dirty|=D_IB;
+        }
+        if (reduced && draw_ready(g, cut_stream, ind)) {
             // Preserve primitive boundaries, even for incomplete lists. The
             // stride is data, not pipeline state. No per-instance commands.
             VkCommandBuffer cmd = cb_of(g, MAIN);
-            if (ind) g->d->vkCmdDrawIndirect(cmd, ind->h, ind->off + 16, 1, 16);
+            if (ind && cut_stream) g->d->vkCmdDrawIndexedIndirect(cmd, ind->h, ind->off + VS_STRIP_DRAW, 1, 20);
+            else if (ind) g->d->vkCmdDrawIndirect(cmd, ind->h, ind->off + 16, 1, 16);
             else {
                 g->d->vkCmdPushConstants(cmd, g->lay_now, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof n, &n);
-                g->d->vkCmdDraw(cmd, n, inst, 0, 0);
+                if (cut_stream) g->d->vkCmdDrawIndexed(cmd, n, inst, 0, 0, 0);
+                else g->d->vkCmdDraw(cmd, n, inst, 0, 0);
             }
         } else replay_reject("late raster failure after vertex dispatch");
+        if (cut_stream) {
+            s->ib=saved_ib;
+            s->ib_off=saved_off;
+            s->ib_type=saved_type;
+            g->dirty|=D_IB;
+        }
         s->sh[SH_VS] = vs;
         s->srv[SH_VS][0] = saved;
         s->srv[SH_VS][1] = saved_args;
@@ -2537,7 +2780,7 @@ static bool gs_sum_prepare(GCtx *g, AtomicPlan *plan, GShader *gs, u32 n, u32 in
     bool dynamic=hs && gs!=hs && hs->tess_activity>=3;
     CbBind factors={0};
     if (dynamic) {
-        if (hs->tess_activity>=3+NCB || !hs->tess_lanes || (gs->sum_kind!=4 && !(gs->sum_kind==10 && hs->tess_triangles==0xffff))) return false;
+        if (hs->tess_activity>=3+NCB || !hs->tess_lanes || (gs->sum_kind!=4 && !((gs->sum_kind==10 || (gs==s->sh[SH_DS] && gs->sum_kind==1)) && hs->tess_triangles==0xffff))) return false;
         factors=s->cb[SH_HS][hs->tess_activity-3];
         if (!factors.b || factors.off>=factors.b->size) return true;
     }
@@ -2577,16 +2820,22 @@ static bool gs_sum_prepare(GCtx *g, AtomicPlan *plan, GShader *gs, u32 n, u32 in
     if (plan->count>=3) return false;
     u32 bias=lean_of(g,out)/4;
     u32 visits=gs->sum_value;
-    if (hs && gs!=hs && gs->sum_kind==10) {
-        // The Windows reference executes a DS per triangle corner and a
-        // GS per triangle. The dynamic kernel sums the triangle count itself.
-        visits=(gs==s->sh[SH_DS]?3u:1u)*(dynamic?1u:hs->tess_triangles);
+    u32 factor_map=dynamic?hs->tess_factor_map:0;
+    if (hs && gs!=hs && (gs->sum_kind==10 || (gs==s->sh[SH_DS] && gs->sum_kind==1))) {
+        // Windows reference with GS consumes three DS results per triangle.
+        // Without GS the same pipeline consumes the unique domain points.
+        bool domain=gs==s->sh[SH_DS], points=domain && !s->sh[SH_GS];
+        if (dynamic && points) factor_map|=8192u;
+        u32 per_patch=dynamic?1u:(points?hs->tess_vertices:hs->tess_triangles);
+        if (!per_patch) return false;
+        visits=per_patch*(domain && !points?3u:1u);
+        if (gs->sum_kind==1 || !domain) visits*=gs->sum_value;
     }
     plan->steps[plan->count++]=(AtomicStep){ .kernel=*kernel,.out=out,.factors=factors,
         .pc={n,inst,first,s->topo==VK_PRIMITIVE_TOPOLOGY_PATCH_LIST?s->patch:gs->gs_arity,
              strip,stride,(u32)s->ib_off,args?(u32)(off/4):~0u,
              gs->sum_word+bias,visits,gs->sum_kind,room,gs->ticket_word+bias,gs->ticket_bias,
-             gs->ticket_step,dynamic?hs->tess_factor_map:0} };
+             gs->ticket_step,factor_map} };
     return true;
 }
 static bool atomic_steps(GCtx *g,const AtomicPlan *plan,bool emit) {
@@ -2639,7 +2888,7 @@ static bool atomic_collect(GCtx *g, AtomicPlan *plan,u32 n,u32 inst,GBuf *args,u
             return false;
         }
         if (!s->sh[SH_VS] ||
-            ((ds->sum_kind==10 || (post_tess && gs->sum_kind==10)) && hs->tess_activity!=1 && !hs->tess_triangles) ||
+            ((ds->sum_kind==1 || ds->sum_kind==10 || (post_tess && gs->sum_kind==10)) && hs->tess_activity!=1 && !hs->tess_triangles) ||
             (post_tess && gs->sum_kind!=4 && !(gs->sum_kind==10 && gs->gs_arity==3)) || s->nso || s->topo!=VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ||
             (hs->sum_kind && s->patch!=hs->gs_arity)) return false;
         if (hs->sum_kind && !gs_sum_prepare(g,plan,hs,n,inst,args,off,indexed,first,false)) return false;
@@ -2649,12 +2898,15 @@ static bool atomic_collect(GCtx *g, AtomicPlan *plan,u32 n,u32 inst,GBuf *args,u
         return !post_tess || gs_sum_prepare(g,plan,gs,n,inst,args,off,indexed,first,false);
     }
     if (!gs || !gs->sum_kind) return true;
-    bool strip = ((gs->gs_arity==2 && s->topo==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) ||
-                                  (gs->gs_arity==3 && s->topo==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP));
+    bool strip = (gs->gs_arity==2 && s->topo==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) ||
+                 (gs->gs_arity==3 && s->topo==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) ||
+                 (gs->gs_arity==4 && s->topo==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY) ||
+                 (gs->gs_arity==6 && s->topo==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY);
     static const VkPrimitiveTopology topo[] = { VK_PRIMITIVE_TOPOLOGY_MAX_ENUM,
         VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
-        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
-    if (!s->sh[SH_VS] || !gs->gs_arity || gs->gs_arity>3 || s->sh[SH_HS] ||
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY,
+        VK_PRIMITIVE_TOPOLOGY_MAX_ENUM, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY };
+    if (!s->sh[SH_VS] || !gs->gs_arity || gs->gs_arity>=COUNT(topo) || s->sh[SH_HS] ||
         s->sh[SH_DS] || (!strip && s->topo != topo[gs->gs_arity]) || s->nso) {
         fprintf(stderr, "vigil: unsupported GS atomic draw topology or stage combination\n");
         return false;
@@ -2697,11 +2949,11 @@ void gfx_draw_indirect(GCtx *g, GBuf *b, u64 off, bool indexed) {
     if (g->s.sh[SH_VS] && g->s.sh[SH_VS]->vs_uav_compute) {
         if (!(b->use & G_INDIRECT) || off % 4) return;
         // An already resident CPU argument record needs neither a GPU size
-        // conversion nor the worst-case 16 MiB position buffer. Never map,
+        // conversion nor the fixed 16 MiB position buffer. Never map,
         // wait for, or read back a buffer that has received a GPU write.
         const u8 *host = b->init ? b->init->map : b->map;
         if (host && !b->last_write && !(b->use & (G_UAV | G_SO)) &&
-            g->s.sh[SH_VS]->vs_replay_slot_plus_one) {
+            g->s.sh[SH_VS]->vs_has_output) {
             u32 record[5];
             memcpy(record, host + off, indexed?20:16);
             vs_uav_draw(g, record[0], record[1], indexed, indexed ? record[2] : 0, NULL, 0, record[indexed?3:2], record[indexed?4:3]);
@@ -3508,6 +3760,7 @@ void gfx_free(GCtx *g) {
     for (int k = 0; k < COUNT(g->guess); k++) guess_drop(&g->guess[k]);
     drop(g->vs_fetch_meta);
     drop(g->vs_positions); for (int k=0; k<COUNT(g->vs_replay); ++k) drop(g->vs_replay[k]);
+    for (int k=0;k<COUNT(g->vs_links);k++) drop(g->vs_links[k].shader);
     drop(g->vs_args); drop(g->vs_convert); drop(g->gs_sum); drop(g->patch_sum);
     state_drop(&g->s); drop(g->flat); drop(g->zero); drop(g->nil_samp); for (int a = 0; a < 16; a++) for (int b = 0; b < 3; b++) for (int c = 0; c < 2; c++) drop(g->nil[a][b][c]);
     gfx_finish(g);

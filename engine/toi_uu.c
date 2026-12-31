@@ -47,11 +47,11 @@ void opt_info(int id, const char **name, bool *def, bool *live) { if (name) *nam
 // Mức "cao": mọi công tắc tăng tốc đang tắt sẵn vì tốn pin hay chưa đo đủ máy. Không cái nào đụng tới hình.
 static const u8 fast[] = {
     OPT_SYNC_CORE, OPT_SYNC_ROLE, OPT_SYNC_BALANCE, OPT_SYNC_PARK, OPT_SYNC_BUFFER,
-    // Include heavy workers in ADPF. Let Vulkan and audio choose their own CPUs.
-    OPT_SYNC_GROUP, OPT_SYNC_LIBRARY, OPT_SYNC_SHORT, OPT_SYNC_SPREAD, OPT_GPU_SAMPLE, OPT_GPU_CREW,
+    // Worker grouping, library affinity and X15 spinning require explicit opt-in.
+    OPT_SYNC_SHORT, OPT_SYNC_SPREAD, OPT_GPU_SAMPLE, OPT_GPU_CREW,
     OPT_IO_AHEAD, OPT_MEM_FILE, OPT_MEM_COLD, OPT_CPU_VEC, OPT_CPU_L3,
     OPT_CPU_LOCK, OPT_GPU_ASK, OPT_CPU_D3DGATE, OPT_GPU_NEAR, OPT_CPU_DIRECT,
-    OPT_CPU_X15_SPIN, OPT_CPU_LIGHTLOCK, OPT_MEM_RETRY
+    OPT_CPU_LIGHTLOCK, OPT_MEM_RETRY
 };
 static const u8 slow[] = { OPT_SYNC_PACE }; // mức "cao" tắt: giữ khung cho đều là bắt luồng chính của game ngủ, game nghẽn CPU thì mất hẳn chừng đó thời gian (đo: 16,9 -> 19,5 khung/giây)
 bool opt_fast(int id) { for (size_t k = 0; k < sizeof fast; k++) if (fast[k] == id) return true; return false; }
